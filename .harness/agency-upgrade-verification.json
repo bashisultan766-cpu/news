@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "phase": "A-to-Z Agency Branding Engine upgrade",
+  "verifiedAt": "2026-11-23",
+  "credentials": {
+    "envFileTouched": false,
+    "cloudflareAccountsPreserved": 15,
+    "secretsPrinted": false
+  },
+  "created": [
+    "src/server/brandingStudio/harness/agents/marketResearchAgent.ts",
+    "src/server/brandingStudio/harness/agents/collateralArtDirector.ts",
+    "src/server/brandingStudio/harness/skills/packaging-and-brand-collateral.md",
+    "src/components/chat/AssetEditBar.tsx",
+    "src/components/chat/CollateralGrid.tsx",
+    "src/components/chat/ResearchCard.tsx",
+    "src/components/chat/__tests__/markdown.test.ts",
+    ".harness/agency-upgrade-verification.json"
+  ],
+  "verification": {
+    "typecheck": "pass",
+    "tests": "28 files / 150 tests pass",
+    "build": "pass",
+    "mockedGeminiSmoke": "market research + brand sheet + 6 logo lanes + 4 collateral lanes all returned valid JSON with zero Cloudflare neurons",
+    "failoverTests": "15-account neuron-exhaustion failover still passes with no secret leakage"
+  },
+  "preserved": [
+    "ECC harness orchestrator, six-plus sub-agents and skills",
+    "Critic >= 8.5 gate with two-pass refinement",
+    "Self-training learning store",
+    "15 Cloudflare Workers AI accounts and automatic failover pool"
+  ]
+}

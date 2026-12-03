@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "phase": "Phase 2 — 100% ECC Harness Fidelity upgrade",
+  "verifiedAt": "2026-11-23",
+  "git": {
+    "initialized": false,
+    "reason": "Repository has no .git. Verification is recorded in this structured file instead. .gitignore already excludes .env*, node_modules, .next and data."
+  },
+  "credentials": {
+    "envFileTouched": false,
+    "cloudflareAccounts": 15,
+    "accountVariablesRead": "names only; values never printed, logged or written"
+  },
+  "created": [
+    "src/server/brandingStudio/harness/agents/promptRefiner.ts",
+    "src/server/brandingStudio/harness/agents/crossSetAuditor.ts",
+    "src/server/brandingStudio/harness/agents/intentRouterAgent.ts",
+    "src/server/brandingStudio/harness/agents/brandConsultantAgent.ts",
+    "src/server/brandingStudio/harness/learningStore.ts",
+    "src/server/brandingStudio/ratioFrame.ts",
+    "src/app/api/branding/harness/learn/route.ts",
+    ".harness/phase2-verification.json"
+  ],
+  "heavilyModified": [
+    "src/server/brandingStudio/harness/orchestrator.ts",
+    "src/server/brandingStudio/harness/agents/promptMasterEngineer.ts",
+    "src/server/brandingStudio/harness/agents/logoCraftDirector.ts",
+    "src/server/brandingStudio/harness/agents/creativeDirectorCritic.ts",
+    "src/server/brandingStudio/harness/agents/socialCampaignDirector.ts",
+    "src/server/brandingStudio/harness/agents/brandStrategist.ts",
+    "src/server/brandingStudio/harness/agents/identityArchitect.ts",
+    "src/server/brandingStudio/harness/agents/agentUtils.ts",
+    "src/server/brandingStudio/harness/skillRegistry.ts",
+    "src/server/brandingStudio/studioChat/turn.ts",
+    "src/server/brandingStudio/cloudflarePool.ts",
+    "src/server/brandingStudio/imageProvider.ts",
+    "src/lib/brandingStudio/harnessTypes.ts",
+    "src/components/chat/ChatSidebar.tsx"
+  ],
+  "deleted": [
+    "src/server/brandingStudio/harness/harnessOrchestrator.ts",
+    "src/server/brandingStudio/harness/brandResearchAgent.ts",
+    "src/server/brandingStudio/harness/brandDesignerAgent.ts",
+    "src/server/brandingStudio/harness/logoAndAssetArchitect.ts",
+    "src/server/brandingStudio/harness/promptCriticAgent.ts",
+    "src/server/brandingStudio/promptArchitect.ts",
+    "src/server/brandingStudio/logoGenerator.ts",
+    "src/server/brandingStudio/packagingStudio.ts",
+    "src/server/brandingStudio/postGenerator.ts",
+    "src/app/api/branding/harness/master/route.ts",
+    "src/app/api/branding/harness/research/route.ts",
+    "src/app/api/branding/logos/route.ts",
+    "src/app/api/branding/logos/revise/route.ts",
+    "src/app/api/branding/packaging/route.ts",
+    "src/app/api/branding/packaging/pack/route.ts",
+    "src/app/api/branding/posts/route.ts",
+    "src/app/api/branding/posts/pack/route.ts",
+    "src/server/brandingStudio/__tests__/promptArchitect.test.ts",
+    "src/server/brandingStudio/__tests__/packagingStudio.test.ts",
+    "src/server/brandingStudio/__tests__/brandingStudio.test.ts",
+    "src/server/brandingStudio/harness/__tests__/harness.test.ts",
+    "src/server/brandingStudio/harness/__tests__/logoAndAssetArchitect.test.ts",
+    "src/server/brandingStudio/harness/__tests__/promptCriticAgent.test.ts"
+  ],
+  "gapClosures": {
+    "regexIntentRouter": "replaced by intentRouterAgent with responseSchema",
+    "cannedConversationalReply": "replaced by brandConsultantAgent",
+    "noLiveResearch": "live runNameCheck report injected as brand-brief report and tagged in dossier sources",
+    "sequentialBatches": "multi-brand batches use mapBoundedSettled concurrency 2",
+    "bulkSharedPrompts": "six isolated logoCraftLane → promptMasterEngineer → promptRefiner/critic lanes at concurrency 3",
+    "criticRubberStamp": "judge failure returns score 0 / approved false; weighted five-dimension score",
+    "misleadingRegenerationTrace": "cross-lane collisions re-run craft + prompt master; trace names the agents actually invoked",
+    "singlePassCustomization": "fresh craft → prompt → adversarial rebuild with two critic passes",
+    "socialUngated": "socialCampaignCritic rubric with two rebuild passes before render",
+    "aspectRatioDropped": "capability-aware width/height for supported models; PNG crop/resize framing for flux-1-schnell",
+    "staticSkillSelection": "mtime-aware cache, selectDynamicSkills and learningStore injection",
+    "noSelfTraining": "rejection lessons and lock/customize wins persisted to skill-evolution.json with promotion API",
+    "competingHarness": "legacy harness and template-era generators/routes deleted"
+  },
+  "criticSelfChecks": [
+    "No credential value or account id appears in created/modified source files.",
+    "Every sub-agent call passes a non-empty responseSchema to client.json (tested).",
+    "Creative Director judge failure yields score 0, approved false (tested).",
+    "Cross-lane collisions trigger a second craft + prompt-engineering pass (code path in orchestrator.ts).",
+    "All social prompts pass socialCampaignCritic before Cloudflare rendering (tested)."
+  ],
+  "testResults": {
+    "typecheck": "pass",
+    "testFiles": 25,
+    "tests": 140,
+    "build": "pass"
+  }
+}
