@@ -69,9 +69,9 @@ describe("CloudflareAccountPool", () => {
 
     expect(urls).toHaveLength(15);
     expect(output.mime).toBe("image/png");
-    expect(output.account).toEqual({ index: 14, label: "Cloudflare 15" });
+    expect(output.account).toEqual({ index: 14, label: "Cloudflare 15", accountIndex: 15 });
     const status = await pool.status();
-    expect(status).toMatchObject({ configured: 15, total: 15, exhausted: 14, activeIndex: 14 });
+    expect(status).toMatchObject({ total: 15, available: 1, coolingDown: 0, exhausted: 14, activeIndex: 14 });
   });
 
   it("reports one explicit quota error only after all 15 accounts are depleted", async () => {

@@ -98,7 +98,7 @@ describe("per-request failover", () => {
     expect(urls[1]).toContain(`/accounts/${B}/`);
 
     const status = await rotationStatus();
-    expect(status.configured).toBe(2);
+    expect(status.total).toBe(2);
     expect(status.exhausted).toBe(1);
     expect(status.activeIndex).toBe(1);
   });
@@ -124,7 +124,7 @@ describe("per-request failover", () => {
     expect(result.mime).toBe("image/png");
     expect(urls).toHaveLength(15);
     const status = await rotationStatus();
-    expect(status.configured).toBe(15);
+    expect(status.total).toBe(15);
     expect(status.exhausted).toBe(14);
     expect(status.activeIndex).toBe(14);
   });
@@ -184,6 +184,25 @@ describe("per-request failover", () => {
     const result = await cloudflarePool.generate({ prompt: "draw" }, { fetch: fetchImpl });
     expect(result.mime).toBe("image/png");
     expect(urls).toHaveLength(2);
+  });
+
+  it("does not cool down accounts when the caller cancelled before the fallback", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return imageResponse();
+    };
+
+    await expect(
+      cloudflarePool.generate({ prompt: "draw" }, { fetch: fetchImpl, signal: controller.signal }),
+    ).rejects.toMatchObject({ kind: "timeout" });
+
+    expect(calls).toBe(0);
+    const status = await rotationStatus();
+    expect(status.exhausted).toBe(0);
+    expect(status.coolingDown).toBe(0);
   });
 
   it("falls through a timeout to the next account", async () => {

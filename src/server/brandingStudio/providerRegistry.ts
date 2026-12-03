@@ -10,7 +10,7 @@
 import { env } from "@/server/env";
 import { imageModel as geminiImageModel, textModel as geminiTextModel } from "./gemini";
 import { cloudflareModel, listAccounts } from "./cloudflareAccounts";
-import { geminiRotationStatus } from "./geminiRotation";
+import { geminiRotationStatus, listGeminiKeys } from "./geminiRotation";
 import { rotationStatus } from "./cloudflareRotation";
 
 export type ImageOperation = "text-to-image" | "reference-conditioned-generation" | "image-editing" | "outpainting";
@@ -82,16 +82,7 @@ export function providerRegistry(): ProviderCapability[] {
 
 /** Synchronous key count is available without awaiting rotation state. */
 function geminiRotationStatusSync(): number {
-  return countKeys();
-}
-
-function countKeys(): number {
-  let count = 0;
-  for (let index = 1; index <= 15; index += 1) {
-    const name = index === 1 ? "GEMINI_API_KEY" : `GEMINI_API_KEY_${index}`;
-    if (env(name)) count += 1;
-  }
-  return count;
+  return listGeminiKeys().length;
 }
 
 /** Full async health view for the status route; contains labels only. */

@@ -22,9 +22,8 @@ const DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_IMAGE_MODEL = "gemini-2.5-flash-image";
 /** Large Brand Bible schemas need a generous single-call budget. */
 const DEFAULT_TEXT_TIMEOUT_MS = 90_000;
-const TIMEOUT_MS = DEFAULT_TEXT_TIMEOUT_MS;
-/** Quota exhausts all 15 keys; 503/timeout uses up to 6 distinct keys. */
-const TEXT_TRANSIENT_KEY_ATTEMPTS = 6;
+/** Quota and transient 503/timeout failover both walk all 15 keys. */
+const TEXT_TRANSIENT_KEY_ATTEMPTS = 15;
 const TRANSIENT_BACKOFF_MIN_MS = 250;
 const TRANSIENT_BACKOFF_MAX_MS = 500;
 const INVALID_KEY_PATTERN =
@@ -62,6 +61,37 @@ export function configured(): boolean {
 }
 
 /** Map an SDK/fetch failure to an honest, key-free error. */
+const IMAGE_SAFETY_FINISH_REASONS = new Set([
+  "SAFETY",
+  "PROHIBITED_CONTENT",
+  "IMAGE_SAFETY",
+  "BLOCKLIST",
+  "SPII",
+  "RECITATION",
+]);
+
+const IMAGE_SAFETY_PATTERN =
+  /safety|blocked|prohibited_content|prohibited content|image_safety|content policy|policy violation|likeness|real person|public figure|celebrity|recitation|spii/i;
+
+/**
+ * Image editing has one extra failure mode that text does not: the provider
+ * may accept the prompt but refuse the reference under its likeness or content
+ * policy. Surface that explicitly so callers can choose a vision-guided
+ * reconstruction instead of treating it as a quota/outage failure.
+ */
+function mapGeminiImageError(error: unknown): GeminiBrandingError {
+  if (error instanceof GeminiBrandingError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (IMAGE_SAFETY_PATTERN.test(message)) {
+    return new GeminiBrandingError(
+      "unsupported-reference",
+      "Gemini declined the image under its safety policy. No image was generated.",
+      422,
+    );
+  }
+  return mapGeminiError(error);
+}
+
 export function mapGeminiError(error: unknown): GeminiBrandingError {
   const message = error instanceof Error ? error.message : String(error);
   const lower = message.toLowerCase();
@@ -587,7 +617,7 @@ export type ImageOutput = {
   mime: string;
   model: string;
   /** Present when the Cloudflare pool served the image. */
-  account?: { index: number; label: string };
+  account?: { index: number; label: string; accountIndex?: number };
   /** Honest provenance for the approved master reference. */
   referenceApplied?: "native" | "composited" | "none";
 };
@@ -631,6 +661,18 @@ export async function generateImageBytes(args: ImageInput, deps: GeminiDeps = {}
     const root = asRecord(response);
     const candidates = asArray(root?.candidates);
     const first = asRecord(candidates[0]);
+    const blockReason = asRecord(root?.promptFeedback)?.blockReason;
+    const finishReason = typeof first?.finishReason === "string" ? first.finishReason.toUpperCase() : "";
+    if (
+      (typeof blockReason === "string" && blockReason.toUpperCase() !== "BLOCK_REASON_UNSPECIFIED") ||
+      IMAGE_SAFETY_FINISH_REASONS.has(finishReason)
+    ) {
+      throw new GeminiBrandingError(
+        "unsupported-reference",
+        "Gemini declined the image under its safety policy. No image was generated.",
+        422,
+      );
+    }
     const parts = asArray(asRecord(first?.content)?.parts);
     for (const part of parts) {
       const blob = asRecord(asRecord(part)?.inlineData);
@@ -645,6 +687,6 @@ export async function generateImageBytes(args: ImageInput, deps: GeminiDeps = {}
     throw new Error("Gemini returned no inline image data.");
   } catch (error) {
     if (error instanceof GeminiBrandingError) throw error;
-    throw mapGeminiError(error);
+    throw mapGeminiImageError(error);
   }
 }

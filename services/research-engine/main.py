@@ -12,7 +12,7 @@ Endpoints
 ---------
 GET  /health              liveness + optional scraper capability
 GET  /api/news/categories category/region presets
-POST /api/news/search     verified, cross-outlet Top-N research
+POST /api/news/search     progressive live Top-N research
 POST /api/news/scrape     full article + cover/inline image context
 """
 
@@ -53,7 +53,7 @@ LAST_SCRAPE_AT: str | None = None
 app = FastAPI(
     title="Brand Forge Research Engine",
     version=SERVICE_VERSION,
-    description="Persistent local news research, verification and article extraction.",
+    description="Persistent local news research and article extraction.",
 )
 
 app.add_middleware(
@@ -177,6 +177,10 @@ async def api_search(payload: SearchRequest) -> dict[str, Any]:
         language=payload.language,
         limit=payload.limit,
         fresh=payload.fresh,
+        mode=payload.mode,
+        sub_queries=payload.subQueries,
+        exclude_urls=payload.excludeUrls,
+        timeframe=payload.timeframe,
     )
     result["elapsedMs"] = round((time.monotonic() - started) * 1000)
     LAST_SEARCH_AT = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

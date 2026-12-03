@@ -18,9 +18,10 @@ import {
   markCooldown,
   markExhausted,
   markSuccess,
+  peekNextAccount,
   rotationStatus,
   selectAccount,
-  type RotationStatus,
+  type PoolAccountStatus,
 } from "./cloudflareRotation";
 import { CloudflareImageError, mapCloudflareError } from "./cloudflareErrors";
 import type { BrandingError } from "./errors";
@@ -46,19 +47,27 @@ export type PoolImageOutput = {
   aspectRatio?: AspectRatio;
   framed?: boolean;
   /** Log-safe account trace for the UI execution rail. */
-  account: { index: number; label: string };
-};
-
-export type PoolAccountStatus = RotationStatus & {
-  total: number;
-  healthy: number;
-  activeLabel: string | null;
+  account: { index: number; label: string; accountIndex: number };
 };
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+/** Map a Workers AI JSON error payload, including HTTP-200 `success:false`. */
+function payloadFailure(payload: unknown): BrandingError | null {
+  const root = asRecord(payload);
+  if (!root || root.success !== false) return null;
+  const errors = Array.isArray(root.errors) ? root.errors : [];
+  const first = asRecord(errors[0]);
+  const code = typeof first?.code === "number" ? first.code : undefined;
+  const message =
+    typeof first?.message === "string" && first.message.trim()
+      ? first.message
+      : "Cloudflare Workers AI reported a failed generation.";
+  return mapCloudflareError(new Error(message), undefined, code);
 }
 
 function decodeBase64(value: string): Uint8Array | null {
@@ -71,13 +80,8 @@ function decodeBase64(value: string): Uint8Array | null {
 function extractJsonImage(payload: unknown): string | null {
   const root = asRecord(payload);
   if (!root) return null;
-  if (root.success === false) {
-    throw new CloudflareImageError(
-      "error",
-      "Cloudflare Workers AI reported a failed generation. No placeholder was created.",
-      502,
-    );
-  }
+  const failure = payloadFailure(payload);
+  if (failure) throw failure;
   const result = asRecord(root.result);
   if (result) {
     for (const key of ["image", "base64", "image_base64"]) {
@@ -140,14 +144,6 @@ export class CloudflareAccountPool {
   /** Ordered, validated accounts currently configured. */
   accounts(): CloudflareAccount[] {
     return listAccounts();
-  }
-
-  get size(): number {
-    return this.accounts().length;
-  }
-
-  configured(): boolean {
-    return this.size > 0;
   }
 
   /**
@@ -250,7 +246,7 @@ export class CloudflareAccountPool {
           mime: framed.mime,
           model: account.model,
           ...(aspectRatio ? { aspectRatio, framed: framed.framed } : {}),
-          account: { index, label: account.label },
+          account: { index, label: account.label, accountIndex: index + 1 },
         },
       };
     } catch (error) {
@@ -281,8 +277,18 @@ export class CloudflareAccountPool {
 
     const fetchImpl = deps.fetch ?? fetch;
     let lastFailure: BrandingError | null = null;
+    if (deps.signal?.aborted) {
+      throw new CloudflareImageError(
+        "timeout",
+        "The image request was cancelled before any Cloudflare account was tried.",
+        504,
+      );
+    }
 
     for (let attempt = 0; attempt < accounts.length; attempt += 1) {
+      // Caller cancellation (revamp budget, closed tab) must never be charged
+      // to an account: stop before selecting and poisoning the rotation.
+      if (deps.signal?.aborted) break;
       const selected = await selectAccount();
       if (!selected) break;
       const result = await this.callAccount(selected.account, selected.index, prompt, fetchImpl, deps.signal, deps.aspectRatio);
@@ -293,6 +299,8 @@ export class CloudflareAccountPool {
       }
 
       lastFailure = result.failure;
+      if (deps.signal?.aborted) break;
+      const accountIndex = selected.index + 1;
       if (result.failure.kind === "quota" || result.failure.kind === "auth") {
         await markExhausted(selected.account.label, result.failure.kind);
       } else if (result.failure.kind === "timeout") {
@@ -300,9 +308,25 @@ export class CloudflareAccountPool {
       } else {
         await markCooldown(selected.account.label, 5_000);
       }
+      const next = await peekNextAccount();
+      // Structured, key-free failover trace. `kind: 'quota'` marks quota/
+      // neuron exhaustion (HTTP 429 / 402 / Cloudflare 4006); never ids/tokens.
+      console.warn("cloudflare.key.failover", {
+        accountIndex,
+        status: result.failure.status ?? null,
+        kind: result.failure.kind,
+        nextAccountIndex: next ? next.index + 1 : null,
+      });
     }
 
     const detail = lastFailure?.message ?? "Every configured account is currently exhausted or cooling down.";
+    if (!lastFailure && deps.signal?.aborted) {
+      throw new CloudflareImageError(
+        "timeout",
+        "The image request was cancelled before any Cloudflare account could run.",
+        504,
+      );
+    }
     if (lastFailure?.kind === "auth") {
       throw new CloudflareImageError(
         "auth",
@@ -339,7 +363,6 @@ export class CloudflareAccountPool {
     return {
       ...rotation,
       total: accounts.length,
-      healthy: Math.max(0, accounts.length - rotation.exhausted - rotation.cooldown),
       activeLabel: active?.label ?? null,
     };
   }

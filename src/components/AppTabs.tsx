@@ -55,16 +55,16 @@ export default function AppTabs() {
       }
       if (branding.status === "fulfilled" && branding.value.ok) {
         const row = (await branding.value.json().catch(() => ({}))) as {
-          geminiKeys?: { configured?: number };
-          imageAccounts?: { healthy?: number; configured?: number };
+          geminiKeys?: { total?: number };
+          imageAccounts?: { available?: number; total?: number };
           textModel?: string;
           imageProvider?: string;
           imageModel?: string;
         };
-        next.geminiKeys = typeof row.geminiKeys?.configured === "number" ? row.geminiKeys.configured : null;
-        next.cloudflare = typeof row.imageAccounts?.healthy === "number"
-          ? row.imageAccounts.healthy
-          : typeof row.imageAccounts?.configured === "number" ? row.imageAccounts.configured : null;
+        next.geminiKeys = typeof row.geminiKeys?.total === "number" ? row.geminiKeys.total : null;
+        next.cloudflare = typeof row.imageAccounts?.available === "number"
+          ? row.imageAccounts.available
+          : typeof row.imageAccounts?.total === "number" ? row.imageAccounts.total : null;
         next.textModel = row.textModel ?? "—";
         next.imageProvider = row.imageProvider ?? "—";
         next.imageModel = row.imageModel ?? "—";

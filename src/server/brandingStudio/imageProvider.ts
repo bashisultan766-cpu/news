@@ -14,7 +14,7 @@
 
 import { createRequire } from "node:module";
 import type { AspectRatio } from "@/lib/brandingStudio/types";
-import { BrandingError } from "./errors";
+import { ALL_IMAGE_QUOTA_EXHAUSTED_MESSAGE, BrandingError } from "./errors";
 import { validateBase64Image } from "@/server/imageValidation";
 import {
   configured as geminiConfigured,
@@ -60,8 +60,20 @@ export type BrandImageDeps = {
   generate?: GeminiDeps["generate"];
   /** Test/diagnostic override only. Never set from `IMAGE_PROVIDER`. */
   provider?: ImageProviderId;
-  /** Hard wall-clock cap for one image, including failover. */
+  /** Wall-clock cap for the Gemini attempt (the primary provider). */
   timeoutMs?: number;
+  /**
+   * Wall-clock cap for the Cloudflare fallback attempt. A fresh timer starts
+   * only after Gemini has failed, so a slow Gemini quota walk can never leave
+   * the fallback holding an already-aborted signal. Defaults to `timeoutMs`.
+   */
+  fallbackTimeoutMs?: number;
+  /**
+   * When false, a Gemini failure is surfaced immediately. Reference-editing
+   * callers use this because the Cloudflare pool is text-to-image only and a
+   * dropped reference would not be a faithful edit.
+   */
+  allowFallback?: boolean;
 };
 
 export type BrandImageInput = {
@@ -196,6 +208,17 @@ function shouldFallBack(error: unknown): boolean {
   );
 }
 
+/** Log-safe failure shape: kind/status only, never a credential or raw body. */
+function errorMeta(error: unknown): { kind: string; status?: number } {
+  if (error instanceof BrandingError) {
+    return {
+      kind: error.kind,
+      ...(error.status !== undefined ? { status: error.status } : {}),
+    };
+  }
+  return { kind: "error" };
+}
+
 /**
  * FLUX.2 requires multipart form data, so the pool's JSON body is adapted for
  * that model. The target model is read from the account-specific pool URL, so
@@ -249,6 +272,12 @@ async function cloudflareGenerate(input: BrandImageInput, deps: BrandImageDeps):
       ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}),
     },
   );
+  // The Cloudflare fallback is text-to-image. Only a locked logo is ever
+  // composited deterministically; a scene/style reference must never be pasted
+  // onto the render as if it had been applied natively.
+  if (input.referenceImage?.role !== "logo") {
+    return { ...output, referenceApplied: "none" };
+  }
   const reference = decodeReference(input.referenceImage);
   if (!reference) return { ...output, referenceApplied: "none" };
   const composited = await compositeReference(output, reference);
@@ -261,21 +290,32 @@ async function cloudflareGenerate(input: BrandImageInput, deps: BrandImageDeps):
  * The one image-generation entry point used by Branding and News Revamp.
  * `generateImageBytes` walks all 15 Gemini keys with zero-delay failover; the
  * Cloudflare pool is entered only after that chain fails with a provider-level
- * error. A test-only `provider` override is the sole way to bypass Gemini.
+ * error. Each provider gets its own wall-clock budget: exhausting the Gemini
+ * budget must never hand an aborted signal to the fallback pool. A test-only
+ * `provider` override is the sole way to bypass Gemini.
  */
 export async function generateBrandImage(
   input: BrandImageInput,
   deps: BrandImageDeps = {},
 ): Promise<ImageOutput> {
   const provider = deps.provider ?? imageProvider();
-  const signal = signalWithTimeout(deps.signal, deps.timeoutMs);
+  const primaryTimeout = provider === "cloudflare" ? deps.fallbackTimeoutMs ?? deps.timeoutMs : deps.timeoutMs;
+  const signal = signalWithTimeout(deps.signal, primaryTimeout);
   const effectiveDeps = signal ? { ...deps, signal } : deps;
 
   if (provider === "cloudflare") {
     if (!cloudflareAvailable()) {
       throw new BrandingError("unconfigured", "No Cloudflare image accounts are configured.", 503);
     }
-    return cloudflareGenerate(input, effectiveDeps);
+    try {
+      return await cloudflareGenerate(input, effectiveDeps);
+    } catch (error) {
+      // Every configured Cloudflare account has been tried and exhausted.
+      if (errorMeta(error).kind === "quota") {
+        throw new BrandingError("quota", ALL_IMAGE_QUOTA_EXHAUSTED_MESSAGE, 429);
+      }
+      throw error;
+    }
   }
 
   const reference = decodeReference(input.referenceImage);
@@ -293,8 +333,41 @@ export async function generateBrandImage(
     );
     return { ...output, referenceApplied: reference ? "native" : "none" };
   } catch (error) {
-    if (!shouldFallBack(error) || !cloudflareAvailable()) throw error;
-    return cloudflareGenerate(input, effectiveDeps);
+    if (deps.allowFallback === false || !shouldFallBack(error) || !cloudflareAvailable()) throw error;
+    // A caller cancellation is not a provider failure: retrying Cloudflare
+    // would burn accounts on a request nobody is waiting for.
+    if (deps.signal?.aborted) throw error;
+
+    const primary = errorMeta(error);
+    console.warn("image.provider.fallback", {
+      from: "gemini",
+      to: "cloudflare",
+      model: geminiImageModel(),
+      fallbackModel: cloudflareModel(),
+      kind: primary.kind,
+      ...(primary.status !== undefined ? { status: primary.status } : {}),
+    });
+
+    // Fresh deadline for the secondary provider.
+    const fallbackSignal = signalWithTimeout(deps.signal, deps.fallbackTimeoutMs ?? deps.timeoutMs);
+    const fallbackDeps = fallbackSignal ? { ...deps, signal: fallbackSignal } : deps;
+    try {
+      return await cloudflareGenerate(input, fallbackDeps);
+    } catch (fallbackError) {
+      const fallback = errorMeta(fallbackError);
+      console.warn("image.provider.fallback.failed", {
+        provider: "cloudflare",
+        model: cloudflareModel(),
+        kind: fallback.kind,
+        ...(fallback.status !== undefined ? { status: fallback.status } : {}),
+      });
+      // Terminal `quota`: all 15 Gemini keys AND all configured Cloudflare
+      // accounts have been tried and exhausted. No image is fabricated.
+      if (fallback.kind === "quota") {
+        throw new BrandingError("quota", ALL_IMAGE_QUOTA_EXHAUSTED_MESSAGE, 429);
+      }
+      throw fallbackError;
+    }
   }
 }
 

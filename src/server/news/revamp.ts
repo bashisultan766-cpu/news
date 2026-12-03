@@ -1,12 +1,12 @@
 /**
  * News Revamp orchestration.
  *
- * scrape → Gemini editorial rewrite → Gemini multimodal visual analysis →
- * unified image engine (Gemini key pool → Cloudflare fallback) → news-specific
- * asset storage → persisted article.
+ * scrape → Gemini editorial rewrite + reference-image acquisition →
+ * scene-faithful image pipeline (reference edit, then vision-guided fallback) →
+ * news-specific asset storage → persisted article.
  *
- * No image client exists here: every visual walks the one provider used by the
- * Branding Studio.
+ * The pipeline owns every provider call; this module only plans, saves and
+ * persists the resulting article.
  */
 
 import { randomUUID } from "node:crypto";
@@ -20,23 +20,19 @@ import type {
   RevampImage,
   RevampStage,
 } from "@/lib/news/types";
-import { categoryLabel } from "@/lib/news/types";
-import { generateBrandImageBatch } from "@/server/brandingStudio/imageProvider";
 import { BrandingError } from "@/server/brandingStudio/errors";
 import { geminiClient } from "@/server/brandingStudio/geminiClient";
-import type { AspectRatio } from "@/lib/brandingStudio/types";
 import { newsMaxImages } from "./config";
 import { isRecord } from "./normalize";
 import { scrapeNews, type ScrapedArticle, type ScrapedImage } from "./researchClient";
 import { newNewsMessageId, mutateNewsChat } from "./store";
 import { saveNewsAsset } from "./assetStore";
+import { fetchEditorialImage, type EditorialImage } from "./referenceImage";
 import {
-  analyzeEditorialImage,
-  fetchEditorialImage,
-  isUsableEditorialImage,
-  type EditorialAnalysis,
-  type EditorialImage,
-} from "./vision";
+  generateEditorialVisuals,
+  type EditorialVisualOutput,
+  type EditorialVisualRequest,
+} from "./imagePipeline";
 
 type RewriteSection = { heading: string; paragraphs: string[] };
 type RewritePayload = { headline: string; dek: string; sections: RewriteSection[] };
@@ -125,23 +121,6 @@ function safeStage(onStage: RevampInput["onStage"], stage: RevampStage): void {
   }
 }
 
-async function mapLimit<T, R>(items: readonly T[], limit: number, run: (item: T, index: number) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workers = Math.max(1, Math.min(limit, items.length));
-  await Promise.all(
-    Array.from({ length: workers }, async () => {
-      for (;;) {
-        const index = cursor;
-        cursor += 1;
-        if (index >= items.length) return;
-        results[index] = await run(items[index]!, index);
-      }
-    }),
-  );
-  return results;
-}
-
 function syntheticScrape(story: NewsStory): ScrapedArticle {
   const summary = story.summary.trim() || `${story.headline}. Reported by ${story.sourceName}.`;
   return {
@@ -193,11 +172,35 @@ type SelectedSource = {
   index: number;
 };
 
+// Sidebar images must never leak into revamp references. The scrape stage
+// only returns images inside the primary article body; this is a defensive
+// second filter dropping anything that still smells like an avatar, logo,
+// ad or related-article thumbnail.
+const BAD_REFERENCE_MARKERS = /(avatar|logo|icon|sprite|favicon|placeholder|tracking|pixel|advert|advertisement|sponsor|sidebar|related|recommended|author|byline|profile|headshot|contributor|masthead)/i;
+
+function isUsableReference(image: ScrapedImage): boolean {
+  const haystack = `${image.url} ${image.alt} ${image.caption}`;
+  return !BAD_REFERENCE_MARKERS.test(haystack);
+}
+
 function selectSources(scrape: ScrapedArticle, story: NewsStory, max: number): SelectedSource[] {
   const seen = new Set<string>();
   const images: ScrapedImage[] = [];
-  for (const image of [scrape.coverImage, ...scrape.images]) {
+  const storyCover: ScrapedImage | null = story.imageUrl
+    ? {
+        url: story.imageUrl,
+        alt: story.headline,
+        caption: "",
+        context: story.summary,
+        paragraphIndex: null,
+        role: "cover",
+      }
+    : null;
+  // Original article-body images first; the story's own cover is only a
+  // last-resort fallback, never ahead of scraped article imagery.
+  for (const image of [scrape.coverImage, ...scrape.images, storyCover]) {
     if (!image || seen.has(image.url)) continue;
+    if (!isUsableReference(image)) continue;
     seen.add(image.url);
     images.push(image);
   }
@@ -249,7 +252,7 @@ function buildRewritePrompt(
     `SOURCE OUTLET: ${story.sourceName}`,
     `ORIGINAL HEADLINE: ${scrape.title || story.headline}`,
     ...(scrape.publishedAt ? [`PUBLISHED: ${scrape.publishedAt}`] : []),
-    `VERIFIED CROSS-SOURCE BADGE: ${story.verification.badge}`,
+    `SOURCE BADGE: ${story.verification.badge}`,
     `EVIDENCE BASIS: ${basis === "full-article" ? "full publisher article" : "publisher did not expose full text; verified summary only"}`,
     "",
     "SOURCE MATERIAL:",
@@ -271,16 +274,6 @@ function buildRewritePrompt(
 }
 
 const MAX_KEY_IMAGES = 3;
-const IMAGE_TIMEOUT_MS = 25_000;
-const REFERENCE_EDITORIAL_PROMPT =
-  "Generate a fresh, copyright-safe editorial press photograph using the attached reference image. " +
-  "Strictly preserve the exact facial identity, likeness, hair, expression, and team jersey/clothing of the " +
-  "person(s) in the reference image. Re-compose the scene from a slightly shifted 3/4 camera angle with updated " +
-  "press-room or stadium lighting, clean unbranded microphones (no copyrighted TV logos or agency watermarks), " +
-  "natural DSLR skin pores, and shallow depth of field. Microphones must be plain black foam with no visible brand " +
-  "marks or station text. " +
-  "If the reference contains no identifiable people, do not invent people or jerseys; preserve the exact vehicle, " +
-  "architecture, crowd and journalistic scene instead.";
 
 type RenderedImage = {
   image: RevampImage;
@@ -289,17 +282,23 @@ type RenderedImage = {
 
 type VisualPlan = {
   selection: SelectedSource;
-  analysis: EditorialAnalysis;
   reference: EditorialImage | null;
+  context: string;
 };
 
 async function loadReferences(
   selected: SelectedSource[],
+  referer: string,
   signal?: AbortSignal,
 ): Promise<{ references: (EditorialImage | null)[]; errors: string[] }> {
   const settled = await Promise.allSettled(
     selected.map((selection) =>
-      selection.source ? fetchEditorialImage(selection.source.url, signal) : Promise.resolve(null),
+      selection.source
+        ? fetchEditorialImage(selection.source.url, {
+            referer,
+            ...(signal ? { signal } : {}),
+          })
+        : Promise.resolve(null),
     ),
   );
   const references: (EditorialImage | null)[] = [];
@@ -308,20 +307,12 @@ async function loadReferences(
   settled.forEach((outcome, index) => {
     if (outcome.status === "rejected") {
       references.push(null);
-      errors.push(`Original visual ${index + 1} could not be downloaded; its prompt was derived from article context.`);
+      errors.push(
+        `Original visual ${index + 1} could not be used; its scene was rebuilt from verified article facts.`,
+      );
       return;
     }
-    const image = outcome.value;
-    if (!image) {
-      references.push(null);
-      return;
-    }
-    if (!isUsableEditorialImage(image)) {
-      references.push(null);
-      errors.push(`Original visual ${index + 1} was a ${image.width}×${image.height} pixel icon and was skipped.`);
-      return;
-    }
-    references.push(image);
+    references.push(outcome.value);
   });
 
   return { references, errors };
@@ -330,70 +321,67 @@ async function loadReferences(
 async function renderVisuals(
   plans: VisualPlan[],
   input: RevampInput,
-): Promise<{ rendered: RenderedImage[]; errors: string[] }> {
-  const inputs = plans.map(({ analysis, reference }) => ({
-    prompt: reference ? `${REFERENCE_EDITORIAL_PROMPT}\n\nSCENE DIRECTION: ${analysis.prompt}` : analysis.prompt,
-    aspectRatio: "16:9" as AspectRatio,
-    ...(reference
-      ? {
-          referenceImage: {
-            base64: Buffer.from(reference.bytes).toString("base64"),
-            mimeType: reference.mime,
-          },
-        }
-      : {}),
+): Promise<{ rendered: RenderedImage[]; errors: string[]; notes: string[] }> {
+  const requests: EditorialVisualRequest[] = plans.map(({ selection, reference, context }) => ({
+    role: selection.role,
+    index: selection.index,
+    reference,
+    storyId: input.story.id,
+    storyHeadline: input.story.headline,
+    storySummary: input.story.summary,
+    ...(selection.source?.alt ? { alt: selection.source.alt } : {}),
+    ...(selection.source?.caption ? { caption: selection.source.caption } : {}),
+    context,
   }));
+
   safeStage(input.onStage, {
     stage: "render",
-    label: `Rendering ${inputs.length} revamped visual${inputs.length === 1 ? "" : "s"} through the unified image engine…`,
-    total: inputs.length,
+    label: `Rebuilding ${requests.length} visual${requests.length === 1 ? "" : "s"} from the original references and verified reporting…`,
+    total: requests.length,
     completed: 0,
   });
 
-  const batch = await generateBrandImageBatch(inputs, {
+  const outcome = await generateEditorialVisuals(requests, {
     concurrency: 3,
-    timeoutMs: IMAGE_TIMEOUT_MS,
     ...(input.signal ? { signal: input.signal } : {}),
   });
+  ensureNotAborted(input.signal);
 
   const rendered: RenderedImage[] = [];
   const errors: string[] = [];
 
-  for (let index = 0; index < inputs.length; index += 1) {
-    const output = batch.outputs[index];
+  for (let index = 0; index < requests.length; index += 1) {
+    const output: EditorialVisualOutput | null = outcome.outputs[index] ?? null;
     const plan = plans[index];
     if (!plan) continue;
-    const { selection, analysis } = plan;
+    const { selection } = plan;
     if (!output) {
       errors.push(`Visual ${index + 1} could not be rendered; the article kept the rest of its visuals.`);
       continue;
     }
 
     const source = selection.source;
+    const fallbackAlt = `${selection.role === "cover" ? "Revamped cover" : "Generated editorial visual"} for ${input.story.headline}`;
+    const alt = source?.alt || output.scene?.subjects || fallbackAlt;
     try {
       const asset = await saveNewsAsset(output.bytes, output.mime, {
         role: selection.role,
         storyId: input.story.id,
-        prompt: analysis.prompt,
+        prompt: output.prompt,
         label: `${input.story.headline.slice(0, 90)} — ${selection.role}`,
-        alt:
-          source?.alt ||
-          analysis.vision?.subjects ||
-          `${selection.role === "cover" ? "Cover" : "Editorial"} visual for ${input.story.headline}`,
+        alt,
       });
       rendered.push({
-        prompt: analysis.prompt,
+        prompt: output.prompt,
         image: {
           id: asset.id,
           url: asset.url,
           role: selection.role,
           index: selection.index,
-          alt:
-            source?.alt ||
-            analysis.vision?.subjects ||
-            `${selection.role === "cover" ? "Revamped cover" : "Generated editorial visual"} for ${input.story.headline}`,
+          alt,
           caption: source?.caption || source?.alt || undefined,
-          prompt: analysis.prompt,
+          prompt: output.prompt,
+          mode: output.mode,
           ...(source
             ? {
                 original: {
@@ -403,7 +391,7 @@ async function renderVisuals(
                 },
               }
             : {}),
-          ...(analysis.vision ? { vision: analysis.vision } : {}),
+          ...(output.scene ? { scene: output.scene } : {}),
         },
       });
     } catch {
@@ -412,29 +400,28 @@ async function renderVisuals(
   }
 
   if (rendered.length === 0) {
-    const reasons = batch.errors.filter(Boolean);
-    if (reasons.length > 0 && reasons.every((reason) => /quota|exhaust|rate limit|unavailable/i.test(reason))) {
-      throw new BrandingError(
-        "quota",
-        "Every configured image key and account is out of quota. No placeholder was created — retry after the allocation resets.",
-        429,
-      );
-    }
-    if (reasons.length > 0 && reasons.every((reason) => /auth|credential|unauthenticated/i.test(reason))) {
-      throw new BrandingError(
-        "auth",
-        "The image provider rejected its credentials. No placeholder was created.",
-        401,
-      );
-    }
-    throw new BrandingError(
-      "error",
-      "No revamped visual could be generated. The original story was not modified.",
-      502,
+    // Visual failure must never discard a successful editorial rewrite. The
+    // caller persists this article with `cover: null` and an honest note.
+    const reasons = outcome.failures.map((failure) => failure.message).filter(Boolean);
+    const quota = reasons.length > 0 && reasons.every((reason) => /quota|exhaust|rate limit|unavailable/i.test(reason));
+    const auth = reasons.length > 0 && reasons.every((reason) => /auth|credential|unauthenticated/i.test(reason));
+    const kind = quota ? "quota" : auth ? "auth" : "error";
+    errors.push(
+      quota
+        ? "Every configured image key and account is out of quota. The rewritten article was saved without new visuals — retry after the allocation resets."
+        : auth
+          ? "The image providers rejected their credentials. The rewritten article was saved without new visuals."
+          : "No new visual could be generated. The rewritten article was saved without new visuals.",
     );
+    console.warn("news.revamp.visuals.degraded", {
+      story: input.story.id,
+      requested: requests.length,
+      rendered: 0,
+      kind,
+    });
   }
 
-  return { rendered, errors };
+  return { rendered, errors, notes: outcome.notes };
 }
 
 function contentBlocks(sections: RewriteSection[]): { blocks: RevampBlock[]; paragraphCount: number } {
@@ -526,7 +513,7 @@ export async function revampNewsStory(input: RevampInput): Promise<RevampArticle
   });
   safeStage(input.onStage, {
     stage: "vision",
-    label: "Reading camera angle, light, composition and mood in each original visual…",
+    label: "Loading each original visual as the composition reference…",
     total: selected.length,
   });
 
@@ -534,48 +521,31 @@ export async function revampNewsStory(input: RevampInput): Promise<RevampArticle
   const createdAt = new Date().toISOString();
   const fetchErrors: string[] = [];
 
-  // Visuals and the editorial rewrite start together. Image bytes are fetched
-  // once, then reused for both vision analysis and reference-guided rendering.
+  // Visuals and the editorial rewrite start together. Each original image is
+  // fetched once and reused as the direct reference for the edit; the vision
+  // description path is only entered when that reference cannot be used.
   const visualsPromise = (async () => {
-    const { references, errors: referenceErrors } = await loadReferences(selected, signal);
+    const { references, errors: referenceErrors } = await loadReferences(selected, story.sourceUrl, signal);
     fetchErrors.push(...referenceErrors);
     ensureNotAborted(signal);
 
-    const analyses = await mapLimit(selected, 3, (source, index) =>
-      analyzeEditorialImage(
-        {
-          ...(references[index] ? { image: references[index] } : {}),
-          ...(source.source?.alt ? { alt: source.source.alt } : {}),
-          ...(source.source?.caption ? { caption: source.source.caption } : {}),
-          context: source.source?.context || source.source?.caption || context || story.summary,
-          role: source.role,
-          storyHeadline: story.headline,
-          storySummary: story.summary,
-          categoryLabel: categoryLabel(story.category),
-          index: source.index,
-        },
-        signal,
-      ),
-    );
-    ensureNotAborted(signal);
-
-    const analysisErrors = analyses.flatMap((analysis) => (analysis.error ? [analysis.error] : []));
-    const plans: VisualPlan[] = analyses.map((analysis, index) => ({
-      selection: selected[index]!,
-      analysis,
+    const plans: VisualPlan[] = selected.map((selection, index) => ({
+      selection,
       reference: references[index] ?? null,
+      context: selection.source?.context || selection.source?.caption || context || story.summary,
     }));
 
     safeStage(input.onStage, {
       stage: "vision",
-      label: "Visual direction engineered",
-      detail: `${analyses.length} rights-safe 16:9 prompt${analyses.length === 1 ? "" : "s"} ready`,
-      total: analyses.length,
-      completed: analyses.length,
+      label: references.some(Boolean)
+        ? "Original visuals locked as the composition reference"
+        : "Building an objective scene brief from the verified reporting",
+      detail: `${plans.length} scene-faithful 16:9 visual${plans.length === 1 ? "" : "s"} queued`,
+      total: plans.length,
+      completed: plans.length,
     });
 
-    const rendered = await renderVisuals(plans, input);
-    return { ...rendered, analysisErrors };
+    return renderVisuals(plans, input);
   })().then(
     (value) => ({ ok: true as const, value }),
     (error) => ({ ok: false as const, error }),
@@ -640,14 +610,33 @@ export async function revampNewsStory(input: RevampInput): Promise<RevampArticle
     });
 
   const [text, visualOutcome] = await Promise.all([rewritePromise, visualsPromise]);
-  if (!visualOutcome.ok) throw visualOutcome.error;
+  if (!visualOutcome.ok) {
+    // Caller cancellation still aborts the revamp. Any other visual-pipeline
+    // failure is degraded to a text-only article instead of discarding it.
+    if (signal?.aborted) throw visualOutcome.error;
+    console.warn("news.revamp.visuals.degraded", {
+      story: story.id,
+      requested: selected.length,
+      rendered: 0,
+      kind: "error",
+    });
+  }
   ensureNotAborted(signal);
 
   const { blocks: content, paragraphCount, preview } = text;
-  const { rendered, errors, analysisErrors } = visualOutcome.value;
+  const visuals = visualOutcome.ok
+    ? visualOutcome.value
+    : {
+        rendered: [] as RenderedImage[],
+        errors: ["The visual pipeline failed before rendering. The rewritten article was saved without new visuals."],
+        notes: [] as string[],
+      };
+  const { rendered, errors, notes } = visuals;
 
-  const cover = rendered.find((item) => item.image.role === "cover")?.image ?? rendered[0]!.image;
-  const inlineImages = rendered.map((item) => item.image).filter((image) => image.id !== cover.id);
+  const cover = rendered.find((item) => item.image.role === "cover")?.image ?? rendered[0]?.image ?? null;
+  const inlineImages = cover
+    ? rendered.map((item) => item.image).filter((image) => image.id !== cover.id)
+    : [];
   const blocks = insertInlineImages(content, paragraphCount, inlineImages);
   const allImages = rendered.map((item) => item.image);
 
@@ -656,16 +645,20 @@ export async function revampNewsStory(input: RevampInput): Promise<RevampArticle
     blocks,
     cover,
     images: allImages,
-    imageErrors: [...new Set([...fetchErrors, ...analysisErrors, ...errors])].slice(0, 8),
+    imageErrors: [...new Set([...fetchErrors, ...notes, ...errors])].slice(0, 8),
   };
 
   try {
+    const inlineCount = cover ? Math.max(0, allImages.length - 1) : 0;
+    const visualSummary = !cover
+      ? "No new visuals were generated; the rewritten article is ready."
+      : inlineCount === 0
+        ? "The new cover is in the studio."
+        : `The cover and ${inlineCount} inline visual${inlineCount === 1 ? "" : "s"} are in the studio.`;
     const message: NewsChatMessage = {
       id: newNewsMessageId(),
       role: "assistant",
-      content: `Revamp ready: “${article.headline}”. The cover and ${Math.max(0, allImages.length - 1)} inline visual${
-        allImages.length - 1 === 1 ? "" : "s"
-      } are in the studio.`,
+      content: `Revamp ready: “${article.headline}”. ${visualSummary}`,
       at: new Date().toISOString(),
       kind: "revamp",
       revampTarget: { storyId: story.id, rank: story.rank, headline: story.headline },

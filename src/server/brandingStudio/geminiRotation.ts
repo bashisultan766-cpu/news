@@ -32,9 +32,13 @@ type RotationState = {
 };
 
 export type GeminiRotationStatus = {
-  configured: number;
-  healthy: number;
+  /** Total configured keys (up to 15). */
+  total: number;
+  /** Keys neither exhausted nor cooling down. */
+  available: number;
+  /** Keys on a short transient cooldown. */
   coolingDown: number;
+  /** Keys marked daily-exhausted for the current UTC day. */
   exhausted: number;
   activeLabel: string | null;
 };
@@ -267,19 +271,19 @@ export async function markGeminiSuccess(label: string): Promise<void> {
 export async function geminiRotationStatus(): Promise<GeminiRotationStatus> {
   const keys = listGeminiKeys();
   if (keys.length === 0) {
-    return { configured: 0, healthy: 0, coolingDown: 0, exhausted: 0, activeLabel: null };
+    return { total: 0, available: 0, coolingDown: 0, exhausted: 0, activeLabel: null };
   }
   const state = await readState();
   const now = Date.now();
-  const healthy = keys.filter((key) => isHealthy(state, key.label, now)).length;
+  const available = keys.filter((key) => isHealthy(state, key.label, now)).length;
   const exhausted = keys.filter((key) => state.dailyExhausted[key.label] === true).length;
   const coolingDown = keys.filter((key) => {
     const until = Number(state.cooldowns[key.label]);
     return Number.isFinite(until) && until > now && state.dailyExhausted[key.label] !== true;
   }).length;
   return {
-    configured: keys.length,
-    healthy,
+    total: keys.length,
+    available,
     coolingDown,
     exhausted,
     activeLabel: keys[state.activeIndex % keys.length]?.label ?? null,

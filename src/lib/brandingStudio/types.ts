@@ -371,6 +371,6 @@ export type BrandingStatus = {
   imageProvider: "cloudflare" | "gemini";
   imageModel: string;
   imageConfigured: boolean;
-  imageAccounts?: { configured: number; activeIndex: number; exhausted: number; cooldown: number };
+  imageAccounts?: { total: number; available: number; activeIndex: number; exhausted: number; coolingDown: number };
   assetStorage: { persistent: boolean; count: number };
 };

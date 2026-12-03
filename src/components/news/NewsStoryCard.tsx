@@ -5,7 +5,7 @@ import type { NewsStory, NewsRevampTarget } from "@/lib/news/types";
 type Props = {
   story: NewsStory;
   busy: boolean;
-  onRevamp: (target: NewsRevampTarget) => void;
+  onRevamp: (target: NewsRevampTarget, story: NewsStory) => void;
 };
 
 export default function NewsStoryCard({ story, busy, onRevamp }: Props) {
@@ -86,7 +86,7 @@ export default function NewsStoryCard({ story, busy, onRevamp }: Props) {
             type="button"
             className="btn btn-primary px-3.5 py-1.5 text-[10px]"
             disabled={busy}
-            onClick={() => onRevamp({ storyId: story.id, rank: story.rank, headline: story.headline })}
+            onClick={() => onRevamp({ storyId: story.id, rank: story.rank, headline: story.headline }, story)}
           >
             Revamp Story
           </button>

@@ -64,7 +64,8 @@ _JUNK_CLASSES = re.compile(
 )
 _BAD_IMAGE = re.compile(
     r"(logo|icon|sprite|avatar|favicon|placeholder|tracking|pixel|1x1|spacer|advert|"
-    r"web-ad|sponsor|support-provided|/themes/|/assets/)",
+    r"web-ad|sponsor|support-provided|/themes/|/assets/|author|byline|profile|headshot|"
+    r"contributor|masthead|userpic|related|sidebar|recirc)",
     re.I,
 )
 _AD_CONTEXT = re.compile(r"(support provided by|sponsored by|advertisement|paid content)", re.I)
@@ -348,6 +349,31 @@ def _extract_paragraphs(container: Tag) -> tuple[list[dict[str, str]], list[dict
     return paragraphs, sections, paragraph_elements, paragraph_texts
 
 
+_AUTHOR_CONTEXT = re.compile(
+    r"(author|byline|avatar|profile|contributor|headshot|masthead|writer|userpic)", re.I
+)
+_NON_ARTICLE_REGION = re.compile(
+    r"(related|recommended|sidebar|recirc|advert|ads|promo|share|social|footer|comment|subscribe|newsletter)",
+    re.I,
+)
+
+
+def _inside_non_article_region(tag: Tag, container: Tag) -> bool:
+    """True when an image lives in a sidebar, footer, ad or author block."""
+    parent = tag.parent
+    while isinstance(parent, Tag):
+        if parent is container:
+            return False
+        name = (parent.name or "").lower()
+        if name in ("aside", "footer", "header", "nav", "form"):
+            return True
+        identity = " ".join(parent.get("class") or []) + " " + str(parent.get("id") or "")
+        if _AUTHOR_CONTEXT.search(identity) or _NON_ARTICLE_REGION.search(identity) or _JUNK_CLASSES.search(identity):
+            return True
+        parent = parent.parent
+    return False
+
+
 def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> dict[str, Any]:
     soup = BeautifulSoup(html_text, "html.parser")
     for tag in soup.find_all(_JUNK_TAGS):
@@ -407,24 +433,38 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
         if isinstance(link, Tag):
             cover_url = _resolve(str(link.get("href") or ""), url)
     if not cover_url:
-        first_img = container.find("img")
-        if isinstance(first_img, Tag) and first_img.attrs is not None:
-            cover_url = _image_url(first_img, url)
+        # First real article-body image (never a sidebar/ad/author avatar).
+        for first_img in container.find_all("img"):
+            if not isinstance(first_img, Tag) or first_img.attrs is None:
+                continue
+            if _inside_non_article_region(first_img, container):
+                continue
+            candidate_src = _image_url(first_img, url)
+            if (
+                candidate_src
+                and not _BAD_IMAGE.search(candidate_src)
+                and not _BAD_IMAGE.search(str(first_img.get("alt") or ""))
+            ):
+                cover_url = candidate_src
+                break
+    # A meta/body cover pointing at a logo/avatar/ad is not a cover.
+    if cover_url and _BAD_IMAGE.search(cover_url):
+        cover_url = ""
 
+    # Images are extracted ONLY from inside the primary article body container
+    # (`container`): related-articles sidebars, footers, ads and author
+    # avatars are decomposed/filtered out and NEVER leak in from elsewhere on
+    # the page. There is no whole-body fallback.
     image_tags: list[Tag] = [
         tag for tag in container.find_all("img")
         if isinstance(tag, Tag) and tag.attrs is not None
     ]
-    if len(image_tags) < 3:
-        body_scope = soup.body if isinstance(soup.body, Tag) else soup
-        image_tags.extend(
-            tag for tag in body_scope.find_all("img")
-            if isinstance(tag, Tag) and tag.attrs is not None and tag not in image_tags
-        )
 
     images: list[dict[str, Any]] = []
     seen_images: set[str] = set()
     for tag in image_tags:
+        if _inside_non_article_region(tag, container):
+            continue
         source = _image_url(tag, url)
         if not source or source in seen_images:
             continue
@@ -459,19 +499,7 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
         if len(images) >= max(1, max_images):
             break
 
-    if cover_url and not any(item["url"] == cover_url for item in images):
-        images.insert(
-            0,
-            {
-                "url": cover_url,
-                "alt": title[:300],
-                "caption": "",
-                "context": excerpt[:400],
-                "paragraphIndex": 0 if paragraphs else None,
-                "role": "cover",
-            },
-        )
-    elif cover_url:
+    if cover_url:
         for item in images:
             item["role"] = "cover" if item["url"] == cover_url else "inline"
 
@@ -576,15 +604,15 @@ async def _fetch_wayback_snapshot(url: str) -> tuple[str, str]:
     ) as client:
         index = await client.get(
             "https://web.archive.org/cdx/search/cdx",
-            params={
-                "url": url,
-                "output": "json",
-                "filter": "statuscode:200",
-                "filter": "mimetype:text/html",
-                "collapse": "digest",
-                "fl": "timestamp,original",
-                "limit": "5",
-            },
+            params=[
+                ("url", url),
+                ("output", "json"),
+                ("filter", "statuscode:200"),
+                ("filter", "mimetype:text/html"),
+                ("collapse", "digest"),
+                ("fl", "timestamp,original"),
+                ("limit", "5"),
+            ],
         )
         if index.status_code >= 400:
             raise ValueError("The archive index is unavailable.")
@@ -685,23 +713,10 @@ def _bing_coverage(query: str) -> list[dict[str, str]]:
     return rows
 
 
-def _apply_coverage_hints(result: dict[str, Any], hint: dict[str, str], max_images: int) -> None:
+def _apply_coverage_hints(result: dict[str, Any], hint: dict[str, str]) -> None:
+    """Fill a missing excerpt from coverage. Images stay article-body-only."""
     if not result.get("excerpt") and hint.get("summary"):
         result["excerpt"] = hint["summary"]
-    if hint.get("image") and not any(item.get("url") == hint["image"] for item in result.get("images") or []):
-        image = {
-            "url": hint["image"],
-            "alt": str(result.get("title") or "")[:200],
-            "caption": "",
-            "context": hint.get("summary", "")[:400],
-            "paragraphIndex": 0,
-            "role": "cover",
-        }
-        images = result.get("images") or []
-        images.insert(0, image)
-        result["images"] = images[: max(1, max_images)]
-        result["coverImage"] = image
-        result["imageCount"] = len(result["images"])
 
 
 async def _synthesise_open_coverage(
@@ -734,7 +749,7 @@ async def _synthesise_open_coverage(
 
         # A direct mirror with real article text is always preferred.
         if result and _article_words(result) >= 40:
-            _apply_coverage_hints(result, hint, max_images)
+            _apply_coverage_hints(result, hint)
             result["url"] = final_url
             result["siteName"] = result.get("siteName") or hint.get("name") or "Open coverage"
             result["extraction"] = "cross-source"
@@ -763,7 +778,7 @@ async def _synthesise_open_coverage(
                 "originalUrl": original_url,
             }
             if hint.get("image"):
-                _apply_coverage_hints(minimal, hint, max_images)
+                _apply_coverage_hints(minimal, hint)
             return minimal
     return None
 

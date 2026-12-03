@@ -17,7 +17,6 @@ import type {
   RevampArticlePreview,
   RevampStage,
 } from "@/lib/news/types";
-import { categoryById } from "@/lib/news/types";
 
 export type NewsPhase = "booting" | "idle" | "researching" | "revamping";
 
@@ -38,7 +37,7 @@ export type NewsStudioApi = {
   sendMessage: (message: string, categoryOverride?: string, editMessageId?: string) => Promise<void>;
   editMessage: (messageId: string, message: string) => Promise<void>;
   researchCategory: (id: string) => void;
-  revampStory: (target: NewsRevampTarget) => void;
+  revampStory: (target: NewsRevampTarget, story?: NewsStory) => void;
   retryRevamp: () => void;
   cancelRevamp: () => void;
   openArticle: (article: RevampArticle) => void;
@@ -96,6 +95,7 @@ export function useNewsStudio(): NewsStudioApi {
 
   const abortRef = useRef<AbortController | null>(null);
   const lastTargetRef = useRef<NewsRevampTarget | null>(null);
+  const lastStoryRef = useRef<NewsStory | null>(null);
 
   const upsertSummary = useCallback((session: NewsChatSession) => {
     const summary = summaryOf(session);
@@ -114,6 +114,29 @@ export function useNewsStudio(): NewsStudioApi {
       if (payload) setStatus(payload);
     } catch {
       // Status is advisory; a failed probe must never block the workspace.
+    }
+  }, []);
+
+  /** Re-sync the visible session after the server reports it is stale. */
+  const adoptLatestChat = useCallback(async () => {
+    try {
+      const response = await fetch("/api/news/chat", { cache: "no-store" });
+      if (!response.ok) return;
+      const payload = await readJson<NewsChatGetResponse>(response);
+      if (!payload) return;
+      setChat(payload.chat);
+      setChats(payload.chats);
+      setPreview(null);
+      setStage(null);
+      setActiveTarget(null);
+      if (payload.chat) {
+        setCategory(payload.chat.category);
+        setArticle(payload.chat.revamps[0] ?? null);
+      } else {
+        setArticle(null);
+      }
+    } catch {
+      // Re-sync is advisory; the current session stays visible if it fails.
     }
   }, []);
 
@@ -172,6 +195,9 @@ export function useNewsStudio(): NewsStudioApi {
       setChats(payload.chats);
       setPreview(null);
       setStage(null);
+      setActiveTarget(null);
+      lastTargetRef.current = null;
+      lastStoryRef.current = null;
       setArticle(payload.chat?.revamps[0] ?? null);
       setCategory(payload.chat?.category ?? "global");
     } catch {
@@ -182,8 +208,8 @@ export function useNewsStudio(): NewsStudioApi {
   }, []);
 
   const revamp = useCallback(
-    async (target: NewsRevampTarget, chatIdOverride?: string) => {
-      const chatId = chatIdOverride ?? chat?.id;
+    async (target: NewsRevampTarget, options?: { story?: NewsStory; chatId?: string }) => {
+      const chatId = options?.chatId ?? chat?.id;
       if (!chatId) {
         setError("Pull a verified story before revamping it.");
         return;
@@ -192,6 +218,7 @@ export function useNewsStudio(): NewsStudioApi {
       const controller = new AbortController();
       abortRef.current = controller;
       lastTargetRef.current = target;
+      lastStoryRef.current = options?.story ?? null;
       setActiveTarget(target);
       setError(null);
       setPreview(null);
@@ -204,12 +231,18 @@ export function useNewsStudio(): NewsStudioApi {
         const response = await fetch("/api/news/revamp", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chatId, storyId: target.storyId, rank: target.rank }),
+          body: JSON.stringify({
+            chatId,
+            storyId: target.storyId,
+            rank: target.rank,
+            ...(options?.story ? { story: options.story } : {}),
+          }),
           signal: controller.signal,
         });
         if (!response.ok) {
           const payload = await readJson<{ error?: string }>(response);
           setError(payload?.error ?? "The revamp could not start. Please retry.");
+          if (response.status === 400 || response.status === 404) void adoptLatestChat();
           return;
         }
 
@@ -264,7 +297,7 @@ export function useNewsStudio(): NewsStudioApi {
         setStage(null);
       }
     },
-    [chat?.id, refreshStatus],
+    [adoptLatestChat, chat?.id, refreshStatus],
   );
 
   const sendMessage = useCallback(
@@ -284,7 +317,9 @@ export function useNewsStudio(): NewsStudioApi {
           body: JSON.stringify({
             ...(chat?.id ? { chatId: chat.id } : {}),
             message,
-            category: categoryOverride ?? category,
+            // Only an explicitly clicked category pill passes categoryOverride.
+            // Typed messages never carry a sticky pill; typed topics always win.
+            ...(categoryOverride ? { categoryOverride } : {}),
             ...(editMessageId ? { editMessageId } : {}),
           }),
         });
@@ -315,10 +350,10 @@ export function useNewsStudio(): NewsStudioApi {
       }
 
       if (nextAction?.type === "revamp") {
-        void revamp(nextAction.target, activeChatId);
+        void revamp(nextAction.target, activeChatId ? { chatId: activeChatId } : undefined);
       }
     },
-    [category, chat?.id, phase, revamp, upsertSummary],
+    [chat?.id, phase, revamp, upsertSummary],
   );
 
   const editMessage = useCallback(
@@ -331,22 +366,25 @@ export function useNewsStudio(): NewsStudioApi {
   const researchCategory = useCallback(
     (id: string) => {
       if (phase !== "idle") return;
-      const config = categoryById(id);
       setCategory(id);
-      void sendMessage(`Get me today's top 5 verified ${config?.label ?? id} news.`, id);
+      // Explicit pill click: trigger a category-feed fetch via categoryOverride.
+      void sendMessage(`Get me today's top 5 verified news.`, id);
     },
     [phase, sendMessage],
   );
 
   const revampStory = useCallback(
-    (target: NewsRevampTarget) => {
-      void revamp(target);
+    (target: NewsRevampTarget, story?: NewsStory) => {
+      void revamp(target, story ? { story } : undefined);
     },
     [revamp],
   );
 
   const retryRevamp = useCallback(() => {
-    if (lastTargetRef.current) void revamp(lastTargetRef.current);
+    const target = lastTargetRef.current;
+    if (!target) return;
+    const story = lastStoryRef.current;
+    void revamp(target, story ? { story } : undefined);
   }, [revamp]);
 
   const cancelRevamp = useCallback(() => {
@@ -403,10 +441,13 @@ export function useNewsStudio(): NewsStudioApi {
   const newSession = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    lastTargetRef.current = null;
+    lastStoryRef.current = null;
     setChat(null);
     setArticle(null);
     setPreview(null);
     setStage(null);
+    setActiveTarget(null);
     setError(null);
     setCategory("global");
     setPhase("idle");

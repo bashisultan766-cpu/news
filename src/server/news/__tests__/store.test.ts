@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ import {
   getNewsChat,
   newsChatFile,
   mutateNewsChat,
+  reloadNewsChat,
   resetNewsChatStore,
   truncateNewsChatFrom,
 } from "../store";
@@ -35,6 +36,7 @@ function sampleArticle(): RevampArticle {
     index: 0,
     alt: "Generated cover",
     prompt: "A rights-safe editorial scene.",
+    mode: "vision_fallback" as const,
   };
   return {
     id: "revamp_2e733fc3-54da-473d-b8fa-bfc424830683",
@@ -77,6 +79,73 @@ describe("news chat store", () => {
     expect(saved?.revamps).toHaveLength(1);
     expect(stored?.cover?.url).toBe("/api/news/assets/asset_1f8f67f4-5848-4562-ab30-115816ea8734");
     expect(newsChatFile()).toBe(path.join(tempDir!, "chats.json"));
+  });
+
+  it("persists a text-only revamp when every visual provider failed", async () => {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), "brand-forge-news-"));
+    process.env.NEWS_DATA_DIR = tempDir;
+    resetNewsChatStore();
+
+    const chat = await createAndSaveNewsChat("global", "wt-wt");
+    expect(chat).not.toBeNull();
+    const base = sampleArticle();
+    const textOnly: RevampArticle = {
+      ...base,
+      blocks: base.blocks.filter((block) => block.type !== "image"),
+      cover: null,
+      images: [],
+      imageErrors: ["Every configured image key and account is out of quota."],
+    };
+    await addNewsRevamp(chat!.id, textOnly);
+
+    const saved = await getNewsChat(chat!.id);
+    expect(saved?.revamps).toHaveLength(1);
+    expect(saved?.revamps[0]?.cover).toBeNull();
+    expect(saved?.revamps[0]?.images).toEqual([]);
+    expect(saved?.revamps[0]?.imageErrors).toHaveLength(1);
+  });
+
+  it("reloads a session from disk when the in-process cache is stale", async () => {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), "brand-forge-news-"));
+    process.env.NEWS_DATA_DIR = tempDir;
+    resetNewsChatStore();
+
+    const chat = await createAndSaveNewsChat("global", "wt-wt");
+    expect(chat).not.toBeNull();
+
+    const story = {
+      id: "story_21c1cab1c74aaa",
+      rank: 1,
+      headline: "Cabinet approves a new energy policy",
+      summary: "The policy was announced yesterday after a long debate.",
+      category: "global",
+      region: "wt-wt",
+      sourceName: "Reuters",
+      sourceUrl: "https://www.reuters.com/world/energy-policy",
+      verification: {
+        verified: true,
+        sourceCount: 2,
+        badge: "Verified: Reuters + BBC News",
+        confidence: 0.9,
+        sources: [
+          { name: "Reuters", domain: "reuters.com", url: "https://www.reuters.com/world/energy-policy" },
+          { name: "BBC News", domain: "bbc.com", url: "https://www.bbc.com/news/energy-policy" },
+        ],
+      },
+    };
+
+    const file = newsChatFile();
+    const disk = JSON.parse(await readFile(file, "utf8")) as {
+      schema: 1;
+      chats: Array<Record<string, unknown>>;
+    };
+    disk.chats[0]!.latestStories = [story];
+    await writeFile(file, JSON.stringify(disk, null, 2), "utf8");
+
+    expect((await getNewsChat(chat!.id))?.latestStories).toHaveLength(0);
+    const reloaded = await reloadNewsChat(chat!.id);
+    expect(reloaded?.latestStories).toHaveLength(1);
+    expect(reloaded?.latestStories[0]?.id).toBe(story.id);
   });
 
   it("truncates a message and everything after it for ChatGPT-style resend", async () => {

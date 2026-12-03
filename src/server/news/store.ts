@@ -71,6 +71,18 @@ function text(value: unknown, max: number): string {
   return typeof value === "string" ? value.slice(0, max) : "";
 }
 
+function normalizeStringArray(value: unknown, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().slice(0, maxLen);
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 function normalizeTarget(value: unknown): NewsRevampTarget | undefined {
   if (!isRecord(value)) return undefined;
   const storyId = text(value.storyId, 80);
@@ -132,6 +144,10 @@ function normalizeChat(value: unknown): NewsChatSession | null {
   const latestStories = normalizeStories(value.latestStories);
   const fallbackStories = latestStories.length ? latestStories : runs[0]?.stories ?? [];
 
+  const topic = text(value.topic, 240).trim();
+  const subQueries = normalizeStringArray(value.subQueries, 4, 200);
+  const seenStoryUrls = normalizeStringArray(value.seenStoryUrls, 500, 2048);
+
   return {
     id,
     title: text(value.title, 90).trim() || "News research",
@@ -141,25 +157,39 @@ function normalizeChat(value: unknown): NewsChatSession | null {
     revamps: normalizeRevamps(value.revamps),
     category: text(value.category, 60) || "global",
     region: text(value.region, 20) || "wt-wt",
+    ...(topic ? { topic } : {}),
+    ...(subQueries.length ? { subQueries } : {}),
+    ...(seenStoryUrls.length ? { seenStoryUrls } : {}),
     createdAt,
     updatedAt,
   };
 }
 
-async function readFromDisk(): Promise<NewsChatSession[]> {
+type DiskChats = { ok: true; chats: NewsChatSession[] } | { ok: false };
+
+async function readFromDiskResult(): Promise<DiskChats> {
   try {
     const raw = await readFile(newsChatFile(), "utf8");
     const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || parsed.schema !== 1 || !Array.isArray(parsed.chats)) return [];
-    return parsed.chats
-      .map(normalizeChat)
-      .filter((chat): chat is NewsChatSession => Boolean(chat))
-      .slice(0, MAX_CHATS);
+    if (!isRecord(parsed) || parsed.schema !== 1 || !Array.isArray(parsed.chats)) return { ok: false };
+    return {
+      ok: true,
+      chats: parsed.chats
+        .map(normalizeChat)
+        .filter((chat): chat is NewsChatSession => Boolean(chat))
+        .slice(0, MAX_CHATS),
+    };
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
-    if (code !== "ENOENT") persistent = false;
-    return cache ?? [];
+    if (code === "ENOENT") return { ok: true, chats: [] };
+    persistent = false;
+    return { ok: false };
   }
+}
+
+async function readFromDisk(): Promise<NewsChatSession[]> {
+  const result = await readFromDiskResult();
+  return result.ok ? result.chats : cache ?? [];
 }
 
 function load(): Promise<NewsChatSession[]> {
@@ -204,6 +234,9 @@ export function createNewsChat(category = "global", region = "wt-wt"): NewsChatS
     revamps: [],
     category,
     region,
+    topic: "",
+    subQueries: [],
+    seenStoryUrls: [],
     createdAt: at,
     updatedAt: at,
   };
@@ -227,6 +260,30 @@ export async function getNewsChat(id: string): Promise<NewsChatSession | null> {
   if (!safeNewsChatId(id)) return null;
   const chats = await load();
   return chats.find((chat) => chat.id === id) ?? null;
+}
+
+/**
+ * Re-read one session straight from disk, bypassing the process cache.
+ *
+ * A long-lived worker can serve a cached session that predates a save made by
+ * another worker. Routes call this when a requested story or session is
+ * missing from the cached copy, before rejecting the request.
+ */
+export async function reloadNewsChat(id: string): Promise<NewsChatSession | null> {
+  if (!safeNewsChatId(id)) return null;
+  let found: NewsChatSession | null = null;
+  const job = writeChain.then(async () => {
+    const result = await readFromDiskResult();
+    if (!result.ok) {
+      found = cache?.find((chat) => chat.id === id) ?? null;
+      return;
+    }
+    cache = result.chats;
+    found = result.chats.find((chat) => chat.id === id) ?? null;
+  });
+  writeChain = job.catch(() => undefined);
+  await job;
+  return found;
 }
 
 export async function saveNewsChat(input: NewsChatSession): Promise<NewsChatSession | null> {
@@ -287,6 +344,21 @@ export async function appendNewsMessage(id: string, message: NewsChatMessage): P
   }));
 }
 
+function rebuildSeenUrls(messages: readonly NewsChatMessage[]): string[] {
+  const out: string[] = [];
+  const push = (value: string | null | undefined) => {
+    if (value && !out.includes(value)) out.push(value);
+  };
+  for (const message of messages) {
+    if (message.kind !== "research") continue;
+    for (const story of message.stories ?? []) {
+      push(story.sourceUrl);
+      for (const source of story.verification.sources) push(source.url);
+    }
+  }
+  return out.slice(0, 500);
+}
+
 /** ChatGPT-style re-send: drop the chosen user message and everything after it. */
 export async function truncateNewsChatFrom(id: string, messageId: string): Promise<NewsChatSession | null> {
   if (!safeNewsChatId(id)) return null;
@@ -316,6 +388,7 @@ export async function truncateNewsChatFrom(id: string, messageId: string): Promi
         (article) => !storyIds.has(article.storyId) && article.createdAt < cutoff,
       ),
       latestStories: lastResearch?.stories ?? runs[0]?.stories ?? [],
+      seenStoryUrls: rebuildSeenUrls(messages),
     };
   });
 }

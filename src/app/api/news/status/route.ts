@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { configured as geminiConfigured } from "@/server/brandingStudio/gemini";
 import { cloudflarePool } from "@/server/brandingStudio/cloudflarePool";
+import { geminiRotationStatus } from "@/server/brandingStudio/geminiRotation";
 import { researchEngineStatus } from "@/server/news/researchClient";
 import { newsChatStorageStatus } from "@/server/news/store";
 import { newsAssetStorageStatus } from "@/server/news/assetStore";
@@ -19,22 +19,16 @@ export async function GET(request: Request) {
     );
   }
 
-  const [engine, pool] = await Promise.all([
+  const [engine, gemini, pool] = await Promise.all([
     researchEngineStatus(),
+    geminiRotationStatus(),
     cloudflarePool.status().catch(() => null),
   ]);
 
   return NextResponse.json({
     engine,
-    gemini: { configured: geminiConfigured() },
-    images: pool
-      ? {
-          configured: pool.configured,
-          healthy: pool.healthy,
-          exhausted: pool.exhausted,
-          activeLabel: pool.activeLabel,
-        }
-      : { configured: 0, healthy: 0, exhausted: 0, activeLabel: null },
+    gemini,
+    images: pool ?? { total: 0, available: 0, coolingDown: 0, exhausted: 0, activeIndex: 0, activeLabel: null },
     storage: {
       ...newsChatStorageStatus(),
       assets: newsAssetStorageStatus().count,

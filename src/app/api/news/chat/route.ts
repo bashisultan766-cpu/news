@@ -5,7 +5,7 @@ import type {
   NewsChatSession,
 } from "@/lib/news/types";
 import { categoryById } from "@/lib/news/types";
-import { classifyNewsIntent } from "@/server/news/chat";
+import { planNewsResearch, type NewsResearchPlan } from "@/server/news/chat";
 import { newsErrorMessage, newsErrorStatus } from "@/server/news/errors";
 import { searchNews } from "@/server/news/researchClient";
 import {
@@ -36,27 +36,25 @@ function userMessage(content: string): NewsChatMessage {
   };
 }
 
-const TITLE_STOPWORDS = new Set([
-  "give", "show", "find", "get", "fetch", "pull", "send", "latest", "today", "todays",
-  "news", "stories", "story", "headlines", "please", "about", "from", "with", "that",
-  "this", "have", "make", "need", "want", "only", "some", "more", "into", "your", "our",
-  "just", "more", "very", "after", "before", "over", "under", "what", "which", "where",
-]);
+function truncate(value: string, max: number): string {
+  const clean = value.replace(/\s+/g, " ").trim();
+  return clean.length <= max ? clean : `${clean.slice(0, max - 1).trimEnd()}…`;
+}
 
-/** Client-facing session title derived from the actual topic, not a fallback label. */
-function smartNewsTitle(label: string, count: number, query: string | undefined, message: string): string {
-  const source = (query || message).replace(/\b\d{1,2}\b/g, " ").toLowerCase();
-  const words = source
-    .split(/[^a-z0-9]+/)
-    .filter((word) => word.length > 2 && !TITLE_STOPWORDS.has(word))
-    .slice(0, 2)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1));
-  const topic = words.join(" ");
-  const cleanLabel = label.replace(/\s*·\s*verified news\s*/i, "");
-  if (!topic || topic.toLowerCase() === cleanLabel.toLowerCase()) {
-    return `${cleanLabel} · Top ${count}`;
-  }
-  return `${cleanLabel} · ${topic}`;
+/**
+ * Session title generated from the ACTUAL executed research plan + results, so
+ * the title and the fetched stories always match.
+ */
+function sessionTitle(
+  plan: Extract<NewsResearchPlan, { kind: "search" }>,
+  stories: readonly { headline: string }[],
+  displayLabel: string,
+): string {
+  const label = displayLabel.replace(/\s*·\s*verified news\s*/i, "").trim() || "News research";
+  const topic = (plan.topic || plan.query || "").replace(/\s+/g, " ").trim();
+  const head = topic && topic.toLowerCase() !== label.toLowerCase() ? `${label} · ${truncate(topic, 40)}` : label;
+  if (stories.length === 0) return truncate(`${head} · Top ${plan.count}`, 90);
+  return truncate(`${head} · ${truncate(stories[0]!.headline, 48)}`, 90);
 }
 
 function assistantMessage(
@@ -121,9 +119,13 @@ export async function POST(request: Request) {
   const requestedId = text(root.chatId, "", 80);
   let chat = safeNewsChatId(requestedId) ? await getNewsChat(requestedId) : null;
 
+  // A top UI category pill passes categoryOverride; it is the ONLY way a pill
+  // triggers a category-feed fetch. Typed messages never carry a sticky pill.
+  const categoryOverride = text(root.categoryOverride, "", 60);
+
   if (!chat) {
     chat = await createAndSaveNewsChat(
-      text(root.category, "global", 60) || "global",
+      categoryOverride || "global",
       text(root.region, "wt-wt", 20) || "wt-wt",
     );
   }
@@ -140,26 +142,28 @@ export async function POST(request: Request) {
     if (truncated) chat = truncated;
   }
 
-  const forcedCategory = text(root.category, "", 60);
-  const fallbackCategory = forcedCategory || chat.category;
+  const activeChat = (await appendNewsMessage(chat.id, userMessage(message))) ?? chat;
 
-  const withUserMessage = await appendNewsMessage(chat.id, userMessage(message));
-  const activeChat = withUserMessage ?? chat;
+  const withUserStories = activeChat.latestStories.length
+    ? activeChat.latestStories
+    : activeChat.runs[0]?.stories ?? [];
 
-  const intent = await classifyNewsIntent({
+  const plan = await planNewsResearch({
     message,
-    category: fallbackCategory,
+    category: activeChat.category || "global",
     region: activeChat.region,
     ...(text(root.language, "", 8) ? { language: text(root.language, "", 8) } : {}),
     messages: activeChat.messages,
-    stories: activeChat.latestStories.length
-      ? activeChat.latestStories
-      : activeChat.runs[0]?.stories ?? [],
+    stories: withUserStories,
     revamps: activeChat.revamps,
+    ...(categoryOverride ? { categoryOverride } : {}),
+    ...(activeChat.topic ? { topic: activeChat.topic } : {}),
+    ...(activeChat.subQueries?.length ? { subQueries: activeChat.subQueries } : {}),
+    ...(activeChat.seenStoryUrls?.length ? { seenStoryUrls: activeChat.seenStoryUrls } : {}),
   });
 
-  if (intent.kind === "chat" || intent.kind === "qa") {
-    const answer = assistantMessage(intent.reply, { kind: "text" });
+  if (plan.kind === "chat" || plan.kind === "qa") {
+    const answer = assistantMessage(plan.reply, { kind: "text" });
     const saved = await mutateNewsChat(activeChat.id, (current) => ({
       ...current,
       messages: [...current.messages, answer].slice(-120),
@@ -171,15 +175,13 @@ export async function POST(request: Request) {
     });
   }
 
-  if (intent.kind === "revamp") {
-    const stories = activeChat.latestStories.length
-      ? activeChat.latestStories
-      : activeChat.runs[0]?.stories ?? [];
-    const story = stories.find((entry) => entry.rank === intent.rank);
+  if (plan.kind === "revamp") {
+    const stories = withUserStories;
+    const story = stories.find((entry) => entry.rank === plan.rank);
 
     if (!story) {
       const answer = assistantMessage(
-        `I don't have a verified story #${intent.rank} in this session yet. Pull a category first, then say "revamp #${intent.rank}".`,
+        `I don't have a verified story #${plan.rank} in this session yet. Pull a category first, then say "revamp #${plan.rank}".`,
         { kind: "text" },
       );
       const saved = await mutateNewsChat(activeChat.id, (current) => ({
@@ -211,20 +213,34 @@ export async function POST(request: Request) {
     });
   }
 
-  const explicitRegion = text(root.region, "", 20) || intent.region;
-  const explicitLanguage = text(root.language, "", 8) || intent.language;
-  const isCustom = intent.category === "custom";
-  const category = categoryById(intent.category);
-  const requested = intent.limit;
+  // kind === "search"
+  const explicitRegion = text(root.region, "", 20) || plan.region;
+  const explicitLanguage = text(root.language, "", 8) || plan.language;
+  const isCustom = plan.category === "custom";
+  const category = categoryById(plan.category);
+  const requested = plan.count;
+  const excludeUrls = plan.seenStoryUrls;
 
   try {
     const result = await searchNews({
-      category: isCustom ? "global" : intent.category,
+      category: isCustom ? "custom" : plan.category,
       region: explicitRegion,
       language: explicitLanguage,
-      ...(intent.query ? { query: intent.query } : {}),
+      ...(plan.query ? { query: plan.query } : {}),
       limit: requested,
+      mode: plan.mode,
+      ...(plan.subQueries.length ? { subQueries: plan.subQueries } : {}),
+      ...(excludeUrls.length ? { excludeUrls } : {}),
+      timeframe: plan.timeframe,
     });
+
+    // Excluding already-shown URLs: a follow-up never repeats a story.
+    const excluded = new Set(excludeUrls);
+    const freshStories = result.stories
+      .filter((story) => !excluded.has(story.sourceUrl))
+      .filter((story, index, all) => all.findIndex((other) => other.sourceUrl === story.sourceUrl) === index)
+      .map((story, index) => ({ ...story, rank: index + 1 }));
+
     const runId = newNewsRunId();
     const createdAt = new Date().toISOString();
     const run = {
@@ -235,7 +251,7 @@ export async function POST(request: Request) {
       regionLabel: result.regionLabel,
       language: result.language,
       query: result.query,
-      stories: result.stories,
+      stories: freshStories,
       note: result.note ?? null,
       createdAt,
       elapsedMs: result.elapsedMs,
@@ -243,44 +259,49 @@ export async function POST(request: Request) {
     };
 
     const displayLabel = isCustom ? "Custom research" : result.categoryLabel;
-    const content = result.stories.length
-      ? `Here are ${result.stories.length}${result.stories.length < requested ? ` of the ${requested} requested` : ""} ${displayLabel} ${
-          result.stories.length === 1 ? "story" : "stories"
-        }${isCustom ? ` on “${intent.query ?? message.slice(0, 80)}”` : ""}. Cross-verified stories carry at least two independent reputable outlets; single-source fills are badged with their outlet and age. Open any source to read the original, or tell me which one to revamp.${
+    const content = freshStories.length
+      ? `Here are ${freshStories.length}${freshStories.length < requested ? ` of the ${requested} requested` : ""} ${displayLabel} ${
+          freshStories.length === 1 ? "story" : "stories"
+        }${isCustom ? ` on “${plan.topic || plan.query || message.slice(0, 80)}”` : ""}, newest first. Open any source to read the original, or tell me which one to revamp.${
           result.note ? ` ${result.note}` : ""
         }`
-      : `I couldn't verify any independent stories for ${displayLabel} right now. ${
+      : `I couldn't find any live stories for ${displayLabel} right now. ${
           result.note ?? "Try a broader topic or a custom query."
         }`;
 
     const answer = assistantMessage(content, {
       kind: "research",
       runId,
-      stories: result.stories,
+      stories: freshStories,
     });
+
+    const newSeenUrls = [
+      ...excluded,
+      ...freshStories.flatMap((story) => [story.sourceUrl, ...story.verification.sources.map((source) => source.url)]),
+    ].filter((value, index, all) => value && all.indexOf(value) === index).slice(0, 500);
 
     const saved = await mutateNewsChat(activeChat.id, (current) => ({
       ...current,
-      title:
-        current.messages.length <= 1
-          ? smartNewsTitle(category?.shortLabel ?? displayLabel, requested, intent.query, message)
-          : current.title,
-      category: isCustom ? "custom" : intent.category,
+      title: sessionTitle(plan, freshStories, category?.shortLabel ?? displayLabel),
+      category: isCustom ? "custom" : plan.category,
       region: result.region,
+      topic: plan.topic || current.topic || "",
+      subQueries: plan.subQueries,
+      seenStoryUrls: newSeenUrls,
       runs: [run, ...current.runs.filter((item) => item.id !== runId)].slice(0, 24),
-      latestStories: result.stories,
+      latestStories: freshStories,
       messages: [...current.messages, answer].slice(-120),
     }));
 
     return NextResponse.json({
       chat: saved ?? activeChat,
-      action: { type: "research", runId, stories: result.stories } satisfies NewsChatAction,
+      action: { type: "research", runId, stories: freshStories } satisfies NewsChatAction,
       engine: { online: true },
     });
   } catch (error) {
     const messageText = newsErrorMessage(error);
     const failed = assistantMessage(
-      `${messageText}${intent.query ? ` Nothing was fabricated for “${intent.query.slice(0, 120)}”.` : ""}`,
+      `${messageText}${plan.query ? ` Nothing was fabricated for “${plan.query.slice(0, 120)}”.` : ""}`,
       { kind: "error" },
     );
     const saved = await mutateNewsChat(activeChat.id, (current) => ({

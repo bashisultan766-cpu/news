@@ -48,6 +48,16 @@ Cloudflare failover.
   When all 30 credentials are depleted the error is explicit — no image is
   fabricated. Rotation state never contains tokens, keys or account ids, and
   is for development use only.
+- **Optional facial-identity refinement (newsroom, off by default).** Core
+  generation stays Gemini -> Cloudflare only; nothing above changes. As a
+  post-processing step, `src/server/news/imagePipeline.ts`
+  `refineFacialIdentity(generatedImage, referenceImage)` can re-lock facial
+  identity onto rendered newsroom visuals. It no-ops unless a
+  face-refinement key is configured via `.env` (`FACE_SWAP_PROVIDER=fal|replicate|none`
+  + `FAL_KEY` / `REPLICATE_API_TOKEN`, optional `FACE_SWAP_MODEL` for
+  identity-preserving models like PuLID / InsightFace), applies only when the
+  original reference contains prominent human faces, and any failure keeps the
+  original render — it never breaks the pipeline and no key is leaked.
 - **Server is the source of truth.** `projectStore.ts` persists the workspace
   under `data/branding/projects.json` (atomic, cap 20); assets use `assetStorage.ts`
   (atomic, cap 100). Ids are allow-listed and never joined from client paths.

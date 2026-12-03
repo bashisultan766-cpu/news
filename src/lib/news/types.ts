@@ -62,11 +62,8 @@ export type NewsStory = {
 export type NewsSearchStats = {
   candidates: number;
   clusters: number;
-  verifiedStories: number;
-  singleSourceDropped: number;
-  backfilled?: number;
+  offTopicDropped: number;
   mergedDuplicates: number;
-  authorityDomains: number;
   feeds: number;
 };
 
@@ -114,17 +111,35 @@ export type NewsChatSummary = {
 /* Revamp contracts                                                    */
 /* ------------------------------------------------------------------ */
 
-export type NewsVisionAnalysis = {
-  visualLevel: string;
-  cameraAngle: string;
+/**
+ * Objective, visual-only scene evidence. Every prominent person's exact
+ * facial appearance (age, ethnicity, hair, build, facial geometry, expression)
+ * is captured, and verified public identity (name + role/team) is preserved
+ * when the evidence and article context verify it so accurate likenesses are
+ * rendered; nothing is invented and no third-party branding is reproduced.
+ * It is the only source of facts for the vision-guided reconstruction mode.
+ */
+export type EditorialScene = {
+  /** One dense paragraph describing only what is visibly present. */
+  scene: string;
+  cameraFraming: string;
+  setting: string;
   lighting: string;
-  composition: string;
-  lensAndDepth?: string;
-  mood: string;
-  style: string;
-  palette?: string[];
-  subjects?: string;
+  subjects: string;
+  action: string;
+  wardrobe: string;
+  weather: string;
+  crowd: string;
+  palette: string[];
 };
+
+/**
+ * reference_edit   — the original article image was passed to the image editor
+ *                    as the direct visual reference.
+ * vision_fallback  — no usable reference existed, or the editor rejected it;
+ *                    a vision/text scene description drove a fresh render.
+ */
+export type RevampImageMode = "reference_edit" | "vision_fallback";
 
 export type RevampImageRole = "cover" | "inline";
 
@@ -136,12 +151,13 @@ export type RevampImage = {
   alt: string;
   caption?: string;
   prompt: string;
+  mode: RevampImageMode;
   original?: {
     url: string;
     alt?: string;
     context?: string;
   };
-  vision?: NewsVisionAnalysis;
+  scene?: EditorialScene;
 };
 
 export type RevampBlock =
@@ -190,6 +206,12 @@ export type NewsChatSession = {
   revamps: RevampArticle[];
   category: string;
   region: string;
+  /** Active research topic carried across turns. */
+  topic?: string;
+  /** Sub-queries generated for the active topic, reused on follow-ups. */
+  subQueries?: string[];
+  /** Source URLs already shown, excluded from follow-up results. */
+  seenStoryUrls?: string[];
   createdAt: string;
   updatedAt: string;
 };
@@ -197,7 +219,11 @@ export type NewsChatSession = {
 export type NewsChatRequest = {
   chatId?: string;
   message?: string;
-  category?: string;
+  /**
+   * Set ONLY when a top UI category pill is explicitly clicked. A typed chat
+   * message never carries a sticky category; typed topics always win.
+   */
+  categoryOverride?: string;
   region?: string;
   language?: string;
   /** Re-send from this user message: it and everything after it are replaced. */

@@ -5,7 +5,6 @@
  * use the same honest, key-free messages without an import cycle.
  */
 
-import { env } from "@/server/env";
 import { BrandingError, type BrandingErrorKind } from "./errors";
 import { listAccounts } from "./cloudflareAccounts";
 
@@ -46,6 +45,7 @@ export function mapCloudflareError(error: unknown, status?: number, code?: numbe
   // account on a 5s cooldown and retry a permanently depleted key.
   if (resolved === 429 || resolved === 402 || lower.includes("429") || lower.includes("402") ||
       lower.includes("payment required") || lower.includes("neuron") ||
+      lower.includes("daily free allocation") || lower.includes("allocation") ||
       lower.includes("quota") || lower.includes("rate limit") || code === 4006) {
     return new CloudflareImageError(
       "quota",
@@ -64,7 +64,7 @@ export function mapCloudflareError(error: unknown, status?: number, code?: numbe
   if (listAccounts().length === 0) {
     return new CloudflareImageError(
       "unconfigured",
-      "Cloudflare Workers AI is not configured. Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in .env.",
+      "Cloudflare Workers AI is not configured. Set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN or numbered CLOUDFLARE_ACCOUNT_ID_1…15 + CLOUDFLARE_API_TOKEN_1…15 in .env.",
       503,
     );
   }
@@ -73,15 +73,4 @@ export function mapCloudflareError(error: unknown, status?: number, code?: numbe
     "Cloudflare Workers AI could not generate this image. No placeholder was created.",
     502,
   );
-}
-
-/** Strict, log-safe primary helpers used by status and legacy callers. */
-export function cloudflareAccountId(): string | undefined {
-  // Match cloudflareAccounts.ts: accept the numbered CLOUDFLARE_1_* primary alias.
-  const value = env("CLOUDFLARE_ACCOUNT_ID") || env("CLOUDFLARE_1_ACCOUNT_ID");
-  return value && /^[a-f0-9]{32}$/i.test(value) ? value : undefined;
-}
-
-export function cloudflareApiToken(): string | undefined {
-  return env("CLOUDFLARE_API_TOKEN");
 }

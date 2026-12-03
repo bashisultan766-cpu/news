@@ -35,6 +35,15 @@ export function isBrandingError(error: unknown): error is BrandingError {
   return error instanceof BrandingError;
 }
 
+/**
+ * The single terminal `quota` message. It is thrown only after EVERY
+ * configured Gemini key (all 15 slots) AND every configured Cloudflare
+ * account (all 15 slots) has been tried and exhausted — never earlier, and
+ * no placeholder image is ever fabricated.
+ */
+export const ALL_IMAGE_QUOTA_EXHAUSTED_MESSAGE =
+  "All Gemini keys and all configured Cloudflare accounts are exhausted";
+
 /** Last-resort mapping for anything that escaped a provider adapter. */
 export function toBrandingError(error: unknown): BrandingError {
   if (isBrandingError(error)) return error;

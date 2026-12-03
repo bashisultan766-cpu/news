@@ -154,11 +154,8 @@ function normalizeStats(value: unknown): NewsSearchStats | undefined {
   const keys: (keyof NewsSearchStats)[] = [
     "candidates",
     "clusters",
-    "verifiedStories",
-    "singleSourceDropped",
-    "backfilled",
+    "offTopicDropped",
     "mergedDuplicates",
-    "authorityDomains",
     "feeds",
   ];
   const stats = {} as NewsSearchStats;
@@ -169,7 +166,21 @@ function normalizeStats(value: unknown): NewsSearchStats | undefined {
 }
 
 export async function searchNews(
-  input: { query?: string; category?: string; region?: string; language?: string; limit?: number },
+  input: {
+    query?: string;
+    category?: string;
+    region?: string;
+    language?: string;
+    limit?: number;
+    /** Engine mode: full category desk, or custom topic search. */
+    mode?: "category_desk" | "custom";
+    /** Sub-queries for the active topic. */
+    subQueries?: string[];
+    /** Source URLs already shown; excluded from results. */
+    excludeUrls?: string[];
+    /** Freshness hint; ordering is always latest-first, count always filled. */
+    timeframe?: string;
+  },
   signal?: AbortSignal,
 ): Promise<EngineSearchResult> {
   const payload = await postJson(
@@ -179,6 +190,10 @@ export async function searchNews(
       category: input.category ?? "global",
       ...(input.region ? { region: input.region } : {}),
       ...(input.language ? { language: input.language } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.subQueries?.length ? { subQueries: input.subQueries.slice(0, 4) } : {}),
+      ...(input.excludeUrls?.length ? { excludeUrls: input.excludeUrls.slice(0, 500) } : {}),
+      ...(input.timeframe ? { timeframe: input.timeframe } : {}),
       limit: Math.max(1, Math.min(25, input.limit ?? 5)),
     },
     newsSearchTimeoutMs(),

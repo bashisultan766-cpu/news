@@ -43,12 +43,11 @@ export type StudioStatus = {
   imageModel: string;
   imageConfigured: boolean;
   imageAccounts: {
-    configured: number;
-    total?: number;
-    healthy?: number;
+    total: number;
+    available: number;
     activeIndex: number;
     exhausted: number;
-    cooldown: number;
+    coolingDown: number;
     activeLabel?: string | null;
   };
   assetStorage: { persistent: boolean; count: number; overCap?: boolean };

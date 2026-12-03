@@ -1,4 +1,6 @@
-import { getNewsChat } from "@/server/news/store";
+import { getNewsChat, reloadNewsChat } from "@/server/news/store";
+import { normalizeStory } from "@/server/news/normalize";
+import { findChatStory } from "@/server/news/storyLookup";
 import { revampNewsStory } from "@/server/news/revamp";
 import { newsErrorMessage } from "@/server/news/errors";
 import { clientKey, rateLimit } from "@/server/rateLimit";
@@ -40,20 +42,65 @@ export async function POST(request: Request) {
   const root = isRecord(body) ? body : {};
   const chatId = text(root.chatId, "", 80);
   if (!chatId) {
+    console.warn("news.revamp.rejected", { reason: "missing-field", missing: "chatId" });
     return Response.json({ error: "A news session id is required." }, { status: 400 });
   }
-  const chat = await getNewsChat(chatId);
+
+  let chat = await getNewsChat(chatId);
   if (!chat) {
-    return Response.json({ error: "That news session no longer exists." }, { status: 404 });
+    chat = await reloadNewsChat(chatId);
+    if (!chat) {
+      console.warn("news.revamp.rejected", { reason: "session-not-found", missing: "session", chatId });
+      return Response.json({ error: "That news session no longer exists." }, { status: 404 });
+    }
   }
 
-  const stories = chat.latestStories.length ? chat.latestStories : chat.runs[0]?.stories ?? [];
   const storyId = text(root.storyId, "", 80);
-  const rank = Number(root.rank ?? root.storyIndex);
-  const story = storyId
-    ? stories.find((entry) => entry.id === storyId)
-    : stories.find((entry) => entry.rank === (Number.isFinite(rank) ? Math.floor(rank) : 1));
+  const rawRank = Number(root.rank ?? root.storyIndex);
+  const rank = Number.isFinite(rawRank) ? Math.floor(rawRank) : 1;
+  const submittedStory = isRecord(root.story) ? normalizeStory(root.story) : null;
+
+  let story = findChatStory(chat, { storyId: storyId || undefined, rank });
   if (!story) {
+    // Older research cards stay on screen after latestStories moves on, and a
+    // long-lived worker may hold a session that predates a save made by
+    // another worker. Re-read the persisted chat before rejecting the revamp.
+    const persisted = await reloadNewsChat(chatId);
+    if (persisted) {
+      chat = persisted;
+      story = findChatStory(chat, { storyId: storyId || undefined, rank });
+    }
+  }
+
+  if (!story && submittedStory) {
+    if (!storyId || submittedStory.id === storyId) {
+      story = submittedStory;
+      console.warn("news.revamp.story.hydrated", {
+        reason: "client-payload",
+        chatId,
+        storyId: story.id,
+      });
+    } else {
+      console.warn("news.revamp.rejected", {
+        reason: "story-mismatch",
+        missing: "matching-story",
+        chatId,
+        storyId,
+      });
+    }
+  }
+
+  if (!story) {
+    console.warn("news.revamp.rejected", {
+      reason: "story-not-found",
+      missing: storyId ? "storyId" : "rank",
+      chatId,
+      storyId: storyId || null,
+      rank,
+      latestStories: chat.latestStories.length,
+      runs: chat.runs.length,
+      messages: chat.messages.length,
+    });
     return Response.json(
       { error: "That verified story is no longer in this session. Pull the category again and retry." },
       { status: 400 },
@@ -92,11 +139,22 @@ export async function POST(request: Request) {
           onStage: (stage) => send("stage", stage),
           onPreview: (preview) => send("article", preview),
         });
+        console.info("news.revamp.completed", {
+          story: story.id,
+          images: article.images.length,
+          cover: Boolean(article.cover),
+        });
         send("done", { article });
       } catch (error) {
-        const kind =
-          error && typeof error === "object" && "kind" in error ? String((error as { kind?: unknown }).kind) : "error";
-        console.warn("news.revamp.failed", { story: story.id, kind });
+        const details =
+          error && typeof error === "object" ? (error as { kind?: unknown; status?: unknown }) : {};
+        const kind = typeof details.kind === "string" ? details.kind : "error";
+        const status = Number(details.status);
+        console.warn("news.revamp.failed", {
+          story: story.id,
+          kind,
+          ...(Number.isFinite(status) ? { status } : {}),
+        });
         send("error", { message: newsErrorMessage(error) });
       } finally {
         closed = true;

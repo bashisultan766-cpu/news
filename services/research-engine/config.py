@@ -14,8 +14,8 @@ SERVICE_NAME = "brand-forge-research-engine"
 SERVICE_VERSION = "1.0.0"
 
 DEFAULT_CATEGORY = "global"
+CUSTOM_CATEGORY = "custom"
 DEFAULT_LIMIT = 5
-MAX_LIMIT = 10
 SEARCH_TIMEOUT_SECONDS = 28.0
 FEED_TIMEOUT_SECONDS = 7.0
 CACHE_TTL_SECONDS = 600
@@ -214,6 +214,16 @@ CATEGORY_CONFIG: dict[str, dict[str, object]] = {
             "https://feeds.npr.org/1001/rss.xml",
         ],
     },
+    CUSTOM_CATEGORY: {
+        "label": "Custom research",
+        "region": "wt-wt",
+        "language": "en",
+        "query": "top news today",
+        "aliases": [],
+        # No static category feeds: a custom topic must never be polluted with
+        # unrelated general World RSS. Discovery comes from the live topic query.
+        "feeds": [],
+    },
 }
 
 # Topic relevance signals. A story must touch at least one of these phrases to
@@ -263,6 +273,8 @@ CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
         "game", "team", "coach", "match", "score", "league", "olympic",
         "sport", "tennis", "golf", "touchdown",
     ),
+    # Custom topics supply their own query terms; no extra desk terms.
+    "custom": (),
 }
 
 # Common abbreviations/synonyms that let a custom query find the same story
@@ -508,19 +520,24 @@ PUBLISHER_DOMAINS: dict[str, str] = {
     "clarin": "clarin.com",
 }
 
-TIER_BONUS = {1: 6.0, 2: 4.0, 3: 2.0}
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
 def category_config(category: str | None) -> tuple[str, dict[str, object]]:
-    """Resolve a free-form category id/alias to a known category."""
+    """Resolve a free-form category id/alias to a known category.
+
+    An empty/unknown category id on a plain category desk falls back to
+    `global`; a free-form custom topic resolves to the proper `custom`
+    category instead of being aliased to `global`.
+    """
     key = (category or "").strip().lower()
+    if not key:
+        return DEFAULT_CATEGORY, CATEGORY_CONFIG[DEFAULT_CATEGORY]
     resolved = CATEGORY_ALIASES.get(key, key)
     if resolved not in CATEGORY_CONFIG:
-        resolved = DEFAULT_CATEGORY
+        resolved = CUSTOM_CATEGORY
     return resolved, CATEGORY_CONFIG[resolved]
 
 
@@ -543,7 +560,7 @@ def google_news_feed(query: str, region: dict[str, str]) -> str:
     """Build a region/language-aware Google News RSS URL."""
     return (
         "https://news.google.com/rss/search?"
-        f"q={quote(query + ' when:2d')}"
+        f"q={quote(query)}"
         f"&hl={region['hl']}&gl={region['gl']}&ceid={region['ceid']}"
     )
 
@@ -567,13 +584,19 @@ def build_query(category: str, config: dict[str, object], custom: str | None) ->
 
 
 def authority_for(domain: str) -> tuple[str, int] | None:
-    """Return (display name, tier) for an apex or subdomain authority."""
+    """Return (display name, tier) for an apex or subdomain authority.
+
+    Used ONLY for nicer display names - never a drop. Unknown domains are not
+    silently dropped; they receive tier 4. No domain allow-list, no tier gate.
+    """
     host = domain.lower().strip(".")
     if host.startswith("www."):
         host = host[4:]
+    if not host:
+        return None
     if host in AUTHORITY_DOMAINS:
         return AUTHORITY_DOMAINS[host]
     for candidate, value in AUTHORITY_DOMAINS.items():
         if host.endswith("." + candidate):
             return value
-    return None
+    return (host, 4)

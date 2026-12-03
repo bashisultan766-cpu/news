@@ -6,13 +6,14 @@
 
 import { isSafeExternalUrl } from "@/lib/nameChecker/urls";
 import type {
+  EditorialScene,
   NewsResearchRun,
   NewsStory,
   NewsVerification,
   RevampArticle,
   RevampBlock,
   RevampImage,
-  NewsVisionAnalysis,
+  RevampImageMode,
 } from "@/lib/news/types";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -74,13 +75,13 @@ export function normalizeStory(value: unknown): NewsStory | null {
   const sources = normalizeSources(rawVerification.sources);
   const sourceCount = Math.max(Number(rawVerification.sourceCount) || 0, sources.length);
   const fallback = value.fallback === true;
-  if (!fallback && (rawVerification.verified !== true || sourceCount < 2)) return null;
-  if (fallback && (sourceCount < 1 || !sources.length)) return null;
 
+  // No verification bar: every genuine, real-world story is kept, including
+  // single-source articles. `verified` is honest metadata, never a filter.
   const verification: NewsVerification = {
-    verified: rawVerification.verified === true,
-    sourceCount: Math.min(25, sourceCount),
-    badge: text(rawVerification.badge, 160) || `Verified: ${sources.slice(0, 2).map((source) => source.name).join(" + ")}`,
+    verified: rawVerification.verified === true || sourceCount >= 2,
+    sourceCount: Math.min(25, Math.max(1, sourceCount || sources.length || 1)),
+    badge: text(rawVerification.badge, 160) || `${sources.slice(0, 2).map((source) => source.name).join(" + ") || text(value.sourceName, 120) || "Source"}`,
     confidence: Math.max(0, Math.min(1, Number(rawVerification.confidence) || 0.7)),
     sources,
   };
@@ -138,36 +139,46 @@ export function normalizeRun(value: unknown): NewsResearchRun | null {
   };
 }
 
-const VISION_KEYS = [
-  "visualLevel",
-  "cameraAngle",
+const REQUIRED_SCENE_TEXTS = [
+  "scene",
+  "cameraFraming",
+  "setting",
   "lighting",
-  "composition",
-  "mood",
-  "style",
+  "subjects",
+  "action",
 ] as const;
 
-export function normalizeVision(value: unknown): NewsVisionAnalysis | undefined {
+const OPTIONAL_SCENE_TEXTS = ["wardrobe", "weather", "crowd"] as const;
+
+export function normalizeEditorialScene(value: unknown): EditorialScene | undefined {
   if (!isRecord(value)) return undefined;
-  const base: Record<string, string> = {};
-  for (const key of VISION_KEYS) {
-    const entry = text(value[key], 400);
+  const base: Record<(typeof REQUIRED_SCENE_TEXTS)[number], string> = {
+    scene: "",
+    cameraFraming: "",
+    setting: "",
+    lighting: "",
+    subjects: "",
+    action: "",
+  };
+  for (const key of REQUIRED_SCENE_TEXTS) {
+    const entry = text(value[key], key === "scene" ? 2400 : 700);
     if (!entry) return undefined;
     base[key] = entry;
   }
+  if (base.scene.length < 60) return undefined;
   const palette = Array.isArray(value.palette)
-    ? value.palette.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 40)).slice(0, 8)
-    : undefined;
+    ? value.palette
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim().slice(0, 40))
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
   return {
-    visualLevel: base.visualLevel!,
-    cameraAngle: base.cameraAngle!,
-    lighting: base.lighting!,
-    composition: base.composition!,
-    mood: base.mood!,
-    style: base.style!,
-    lensAndDepth: text(value.lensAndDepth, 300) || undefined,
-    subjects: text(value.subjects, 500) || undefined,
-    ...(palette && palette.length ? { palette } : {}),
+    ...base,
+    wardrobe: text(value.wardrobe, 700) || "Not visible.",
+    weather: text(value.weather, 700) || "Not visible.",
+    crowd: text(value.crowd, 700) || "Not visible.",
+    palette,
   };
 }
 
@@ -179,6 +190,14 @@ export function normalizeRevampImage(value: unknown): RevampImage | null {
   if (!/^asset_[A-Za-z0-9_-]{6,64}$/.test(id) || !url || !role) return null;
   const original = isRecord(value.original) ? value.original : null;
   const originalUrl = original ? safeUrl(original.url) : undefined;
+  // Persisted pre-refactor images had no mode. Their `original` block is the
+  // honest signal that the source photo was used as a direct reference.
+  const mode: RevampImageMode =
+    value.mode === "reference_edit" || value.mode === "vision_fallback"
+      ? value.mode
+      : original
+        ? "reference_edit"
+        : "vision_fallback";
   return {
     id,
     url,
@@ -187,6 +206,7 @@ export function normalizeRevampImage(value: unknown): RevampImage | null {
     alt: text(value.alt, 500),
     caption: text(value.caption, 500) || undefined,
     prompt: text(value.prompt, 4000),
+    mode,
     ...(original && originalUrl
       ? {
           original: {
@@ -196,7 +216,7 @@ export function normalizeRevampImage(value: unknown): RevampImage | null {
           },
         }
       : {}),
-    vision: normalizeVision(value.vision),
+    scene: normalizeEditorialScene(value.scene),
   };
 }
 
@@ -237,7 +257,9 @@ export function normalizeRevampArticle(value: unknown): RevampArticle | null {
     ? value.blocks.map(normalizeBlock).filter((block): block is RevampBlock => Boolean(block))
     : [];
   const wordCount = blocks.reduce((count, block) => count + (block.type === "image" ? 0 : block.text.split(/\s+/).length), 0);
-  if (!cover || blocks.length < 2) return null;
+  // A cover is optional: when every image provider is exhausted the rewrite is
+  // still a complete, persistable text-only article.
+  if (blocks.length < 2) return null;
 
   const imageErrors = Array.isArray(value.imageErrors)
     ? value.imageErrors.filter((item): item is string => typeof item === "string").map((item) => item.slice(0, 200)).slice(0, 8)

@@ -8,6 +8,7 @@ import type {
   NewsChatSession,
   NewsRevampTarget,
   NewsStatusResponse,
+  NewsStory,
   RevampArticle,
 } from "@/lib/news/types";
 import { NEWS_CATEGORIES } from "@/lib/news/types";
@@ -65,7 +66,7 @@ function StatusRow({ status }: { status: NewsStatusResponse | null }) {
       <StatusChip
         tone={gemini ? "ok" : "warn"}
         label={gemini ? "Writing models" : "Models unavailable"}
-        title="Gemini owns every editorial rewrite and vision analysis."
+        title="Gemini owns every editorial rewrite, reference edit and vision fallback."
       />
       <StatusChip
         tone={configured === 0 ? "warn" : healthy > 0 ? "ok" : "warn"}
@@ -123,7 +124,7 @@ function MessageRow({
   message: NewsChatMessage;
   chat: NewsChatSession;
   busy: boolean;
-  onRevamp: (target: NewsRevampTarget) => void;
+  onRevamp: (target: NewsRevampTarget, story: NewsStory) => void;
   onOpenArticle: (article: RevampArticle) => void;
   onEdit: (id: string, content: string) => void;
 }) {
@@ -324,8 +325,7 @@ function EmptyThread({ onPrompt }: { onPrompt: (prompt: string) => void }) {
         What's happening in the world?
       </h2>
       <p className="mt-2 max-w-md text-[12px] leading-relaxed text-fog">
-        Pick a desk above or ask for any topic. Every story is cross-checked against at least two independent
-        reputable outlets before it appears — clickbait, blogs and single-source rumours are discarded.
+        Pick a desk above or ask for any topic. Live stories from across the web, newest first.
       </p>
 
       <div className="mt-6 grid w-full gap-2 sm:grid-cols-2">
@@ -346,7 +346,7 @@ function EmptyThread({ onPrompt }: { onPrompt: (prompt: string) => void }) {
         <ul className="mt-2 space-y-1.5 text-[11px] leading-relaxed text-fog">
           <li>· Top 5 verified stories with the outlets that carry each one.</li>
           <li>· Full article extraction, cover and inline image context.</li>
-          <li>· Gemini editorial rewrite plus vision-read visuals, all downloadable.</li>
+          <li>· Gemini editorial rewrite plus reference-guided cover and inline visuals, all downloadable.</li>
         </ul>
       </div>
     </div>
@@ -378,8 +378,8 @@ export default function NewsStudio() {
     void studio.sendMessage(message);
   };
 
-  const revamp = (target: NewsRevampTarget) => {
-    studio.revampStory(target);
+  const revamp = (target: NewsRevampTarget, story: NewsStory) => {
+    studio.revampStory(target, story);
     setStudioOpen(true);
   };
 

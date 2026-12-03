@@ -23,7 +23,7 @@ type Props = {
   error: string | null;
   activeTarget: NewsRevampTarget | null;
   featuredStory: NewsStory | null;
-  onRevamp: (target: NewsRevampTarget) => void;
+  onRevamp: (target: NewsRevampTarget, story: NewsStory) => void;
   onRetry: () => void;
   onCancel: () => void;
   onDismissError: () => void;
@@ -61,8 +61,11 @@ function VisionDetails({ images }: { images: RevampImage[] }) {
               <span className="font-semibold text-fog">
                 Visual {index + 1} · {image.role}
               </span>
-              {image.vision?.cameraAngle ? <span>· {image.vision.cameraAngle}</span> : null}
-              {image.vision?.lighting ? <span>· {image.vision.lighting}</span> : null}
+              <span>
+                · {image.mode === "reference_edit" ? "Reference edit" : "Vision-guided fallback"}
+              </span>
+              {image.scene?.cameraFraming ? <span>· {image.scene.cameraFraming}</span> : null}
+              {image.scene?.lighting ? <span>· {image.scene.lighting}</span> : null}
             </div>
             <p className="mt-2 max-h-52 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-fog">
               {image.prompt || "No prompt was retained for this visual."}
@@ -80,8 +83,9 @@ function VisionDetails({ images }: { images: RevampImage[] }) {
           </div>
         ))}
         <p className="text-[10px] leading-relaxed text-dim">
-          Every visual is newly generated from an engineered prompt. The original frame is read for camera,
-          light and composition only — it is never copied or republished.
+          Every visual is rebuilt from the original source image as a direct reference edit, or from an
+          objective vision description when no usable reference exists. Composition, subjects and setting are
+          preserved; no props or scene elements are invented. The original frame is never copied or republished.
         </p>
       </div>
     </details>
@@ -259,7 +263,10 @@ export default function RevampStudio({
                   <button
                     type="button"
                     onClick={() =>
-                      onRevamp({ storyId: featuredStory.id, rank: featuredStory.rank, headline: featuredStory.headline })
+                      onRevamp(
+                        { storyId: featuredStory.id, rank: featuredStory.rank, headline: featuredStory.headline },
+                        featuredStory,
+                      )
                     }
                     className="btn px-2.5 py-1 text-[10px]"
                   >
@@ -464,11 +471,14 @@ export default function RevampStudio({
                   <button
                     type="button"
                     onClick={() =>
-                      onRevamp({
-                        storyId: featuredStory.id,
-                        rank: featuredStory.rank,
-                        headline: featuredStory.headline,
-                      })
+                      onRevamp(
+                        {
+                          storyId: featuredStory.id,
+                          rank: featuredStory.rank,
+                          headline: featuredStory.headline,
+                        },
+                        featuredStory,
+                      )
                     }
                     className="btn btn-primary px-3 py-1.5 text-[11px]"
                   >
@@ -486,8 +496,7 @@ export default function RevampStudio({
               </div>
             ) : (
               <p className="mt-5 rounded-lg border border-line bg-panel-2/40 px-3 py-2 text-[10px] leading-relaxed text-dim">
-                Pull a category first. Only stories carried by at least two independent reputable outlets appear
-                here.
+                Pull a category first, then choose a live story to revamp.
               </p>
             )}
 

@@ -28,11 +28,20 @@ export type RotationState = {
 };
 
 export type RotationStatus = {
-  configured: number;
-  activeIndex: number;
+  /** Total configured accounts. */
+  total: number;
+  /** Accounts neither exhausted nor cooling down. */
+  available: number;
+  /** Accounts on a short transient cooldown. */
+  coolingDown: number;
+  /** Accounts marked quota/auth exhausted for the current UTC day. */
   exhausted: number;
-  cooldown: number;
+  activeIndex: number;
+  activeLabel: string | null;
 };
+
+/** Public pool status: counts and log-safe labels only. */
+export type PoolAccountStatus = RotationStatus;
 
 function emptyState(): RotationState {
   return {
@@ -136,7 +145,14 @@ function isCoolingDown(state: RotationState, label: string, now: number): boolea
   return Boolean(entry && entry.until > now);
 }
 
-/** Pick the next usable account, starting from the last successful one. */
+/**
+ * Pick the next usable account with strict sequential rotation.
+ *
+ * Accounts are always scanned in order from slot 1; an account is skipped only
+ * while it is exhausted or cooling down. Account #1 is used until it is
+ * exhausted, then Account #2, and so on up to #15. The cursor persists the
+ * last active account for status reporting; selection always restarts at #1.
+ */
 export function selectAccount(): Promise<{ account: CloudflareAccount; index: number } | null> {
   return withLock(async () => {
     const accounts = listAccounts();
@@ -144,8 +160,7 @@ export function selectAccount(): Promise<{ account: CloudflareAccount; index: nu
 
     const state = await readState();
     const now = Date.now();
-    for (let offset = 0; offset < accounts.length; offset += 1) {
-      const index = (state.activeIndex + offset) % accounts.length;
+    for (let index = 0; index < accounts.length; index += 1) {
       const account = accounts[index];
       if (!account) continue;
       if (isExhausted(state, account.label, now) || isCoolingDown(state, account.label, now)) continue;
@@ -157,6 +172,24 @@ export function selectAccount(): Promise<{ account: CloudflareAccount; index: nu
     }
     return null;
   });
+}
+
+/**
+ * Read-only peek at the next healthy account after marking state. No cursor
+ * advance, no persistence — used only for `cloudflare.key.failover` logging.
+ */
+export async function peekNextAccount(): Promise<{ account: CloudflareAccount; index: number } | null> {
+  const accounts = listAccounts();
+  if (accounts.length === 0) return null;
+  const state = await readState();
+  const now = Date.now();
+  for (let index = 0; index < accounts.length; index += 1) {
+    const account = accounts[index];
+    if (!account) continue;
+    if (isExhausted(state, account.label, now) || isCoolingDown(state, account.label, now)) continue;
+    return { account, index };
+  }
+  return null;
 }
 
 export function markExhausted(label: string, reason: string): Promise<void> {
@@ -185,16 +218,23 @@ export function markSuccess(label: string): Promise<void> {
   });
 }
 
-/** Counts only — no labels, ids, tokens or paths are exposed. */
+/** Counts and safe labels only — no ids, tokens or paths are exposed. */
 export async function rotationStatus(): Promise<RotationStatus> {
   const accounts = listAccounts();
   const state = await readState();
   const now = Date.now();
+  const exhausted = accounts.filter((account) => isExhausted(state, account.label, now)).length;
+  const coolingDown = accounts.filter(
+    (account) => !isExhausted(state, account.label, now) && isCoolingDown(state, account.label, now),
+  ).length;
+  const activeIndex = accounts.length === 0 ? 0 : Math.min(state.activeIndex, accounts.length - 1);
   return {
-    configured: accounts.length,
-    activeIndex: accounts.length === 0 ? 0 : Math.min(state.activeIndex, accounts.length - 1),
-    exhausted: accounts.filter((account) => isExhausted(state, account.label, now)).length,
-    cooldown: accounts.filter((account) => isCoolingDown(state, account.label, now)).length,
+    total: accounts.length,
+    available: Math.max(0, accounts.length - exhausted - coolingDown),
+    coolingDown,
+    exhausted,
+    activeIndex,
+    activeLabel: accounts[activeIndex]?.label ?? null,
   };
 }
 
