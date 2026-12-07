@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { NewsChatMessage, NewsStory } from "@/lib/news/types";
 import type { NewsChatContext } from "../chat";
 import { countFromHistory, isFollowUpRequest, planNewsResearch } from "../chat";
@@ -157,5 +157,96 @@ describe("countFromHistory scans ONLY user messages", () => {
       msg("assistant", "Here are 3 stories... or should I give you 99 more?", "msg_2"),
     ];
     expect(countFromHistory(messages)).toBe(3);
+  });
+});
+
+describe("editorial Q&A on loaded stories & Cloudflare text fallback", () => {
+  const loaded = [
+    story(1, "https://nypost.com/entertainment/1", "Actor celebrates hometown housing project"),
+    story(2, "https://www.nbcnews.com/entertainment/2", "Oscars snubs spark industry debate"),
+  ];
+
+  it("keeps cross-category suitability questions in contextual_qa with preserved line breaks", async () => {
+    const multilineReply =
+      "Story #1: Partial Yes — mentions housing project.\n\nStory #2: No — pure awards entertainment, does not fit Real Estate.";
+    const plan = await planNewsResearch(
+      {
+        ...base,
+        newspaper: "urban",
+        category: "entertainment",
+        message: "Can we put these 10 stories in Real Estate? Yes or no with reasons.",
+        stories: loaded,
+      },
+      { client: fakeClient({ mode: "contextual_qa", reply: multilineReply }) },
+    );
+    expect(plan.kind).toBe("qa");
+    if (plan.kind === "qa") {
+      expect(plan.reply).toContain("\n\n");
+      expect(plan.reply).toContain("Story #2: No");
+    }
+  });
+
+  it("detects Roman Urdu cross-category suitability questions offline without starting a search", async () => {
+    const plan = await planNewsResearch(
+      {
+        ...base,
+        newspaper: "urban",
+        category: "entertainment",
+        message: "kya yeh 10 news hum Real Estate mein put kar sakte hain ya use kar sakte hain?",
+        stories: loaded,
+      },
+      { client: offline },
+    );
+    expect(plan.kind).toBe("qa");
+  });
+
+  it("falls back to Cloudflare Workers AI when Gemini text fails in chat", async () => {
+    const prevModel = process.env.CLOUDFLARE_TEXT_MODEL;
+    const prevAcc = process.env.BF_CF_TEXT_ACCOUNT_ID;
+    const prevTok = process.env.BF_CF_TEXT_API_TOKEN;
+    process.env.CLOUDFLARE_TEXT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+    process.env.BF_CF_TEXT_ACCOUNT_ID = "acc-test-123";
+    process.env.BF_CF_TEXT_API_TOKEN = "tok-test-xyz";
+
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          result: {
+            response: JSON.stringify({
+              mode: "contextual_qa",
+              reply: "Haan, Story #1 Real Estate angle ke saath chal sakti hai; Story #2 entertainment ke liye behtar hai.",
+            }),
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const plan = await planNewsResearch(
+        {
+          ...base,
+          newspaper: "urban",
+          category: "entertainment",
+          message: "kya yeh news real estate mein use kar sakte hain?",
+          stories: loaded,
+        },
+        { client: offline, allowCloudflareFallback: true },
+      );
+      expect(plan.kind).toBe("qa");
+      if (plan.kind === "qa") {
+        expect(plan.reply).toContain("Story #1");
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      if (prevModel === undefined) delete process.env.CLOUDFLARE_TEXT_MODEL;
+      else process.env.CLOUDFLARE_TEXT_MODEL = prevModel;
+      if (prevAcc === undefined) delete process.env.BF_CF_TEXT_ACCOUNT_ID;
+      else process.env.BF_CF_TEXT_ACCOUNT_ID = prevAcc;
+      if (prevTok === undefined) delete process.env.BF_CF_TEXT_API_TOKEN;
+      else process.env.BF_CF_TEXT_API_TOKEN = prevTok;
+    }
   });
 });

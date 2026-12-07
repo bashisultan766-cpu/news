@@ -5,13 +5,14 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import MailCallLogo from "@/components/news/MailCallLogo";
 
-/** "news" builds ship the Newsroom & Revamp tool only. */
+/** "news" builds ship the MailCall Newspaper tool only. */
 const isNewsMode = process.env.NEXT_PUBLIC_APP_MODE === "news";
 
 const ALL_TABS = [
   { href: "/", label: "Branding Studio" },
-  { href: "/news-revamp", label: "Newsroom & Revamp" },
+  { href: "/news-revamp", label: "MailCall Newspaper" },
 ] as const;
 
 const TABS = isNewsMode ? ALL_TABS.filter((tab) => tab.href !== "/") : ALL_TABS;
@@ -86,11 +87,26 @@ export default function AppTabs() {
     <>
       <header className="relative z-30 shrink-0 border-b border-white/[0.07] bg-[rgba(12,14,20,0.78)] backdrop-blur-xl">
         <div className="mx-auto flex h-14 w-full max-w-[1800px] items-center gap-4 px-4 sm:px-6">
-          <Link href="/" className="flex shrink-0 items-center gap-2.5" aria-label="Brand Forge home">
-            <span className="grid h-8 w-8 place-items-center rounded-xl border border-white/[0.12] bg-gradient-to-br from-white/[0.14] to-white/[0.03] text-[12px] font-bold tracking-tight text-chalk">
-              BF
-            </span>
-            <span className="text-[13px] font-bold uppercase tracking-[0.16em] text-chalk">Brand Forge</span>
+          <Link
+            href={isNewsMode ? "/news-revamp" : "/"}
+            className="flex shrink-0 items-center gap-2.5"
+            aria-label={isNewsMode ? "MailCall Newspaper home" : "Brand Forge home"}
+          >
+            {isNewsMode ? (
+              <>
+                <MailCallLogo size="sm" />
+                <span className="text-[13px] font-bold uppercase tracking-[0.12em] text-chalk">
+                  MailCall Newspaper
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="grid h-8 w-8 place-items-center rounded-xl border border-white/[0.12] bg-gradient-to-br from-white/[0.14] to-white/[0.03] text-[12px] font-bold tracking-tight text-chalk">
+                  BF
+                </span>
+                <span className="text-[13px] font-bold uppercase tracking-[0.16em] text-chalk">Brand Forge</span>
+              </>
+            )}
           </Link>
 
           <nav aria-label="Workspace" className="mx-auto flex items-center rounded-full border border-white/[0.07] bg-black/25 p-1">
@@ -98,15 +114,21 @@ export default function AppTabs() {
               const active = tab.href === "/"
                 ? pathname === "/"
                 : pathname.startsWith(tab.href) || (isNewsMode && pathname === "/");
+              const isMailCall = tab.href === "/news-revamp";
               return (
                 <Link
                   key={tab.href}
                   href={tab.href}
                   aria-current={active ? "page" : undefined}
-                  className={`whitespace-nowrap rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-all sm:px-5 ${
-                    active ? "bg-white/[0.11] text-chalk shadow-[0_0_20px_rgba(255,255,255,0.05)]" : "text-dim hover:text-fog"
+                  className={`inline-flex items-center gap-2 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[11px] font-semibold transition-all sm:px-5 ${
+                    active
+                      ? isMailCall
+                        ? "border border-red-500/35 bg-red-600/20 text-chalk shadow-[0_0_20px_rgba(220,38,38,0.18)]"
+                        : "bg-white/[0.11] text-chalk shadow-[0_0_20px_rgba(255,255,255,0.05)]"
+                      : "text-dim hover:text-fog"
                   }`}
                 >
+                  {isMailCall ? <MailCallLogo size="xs" /> : null}
                   {tab.label}
                 </Link>
               );

@@ -11,6 +11,7 @@ import type {
   RevampStage,
 } from "@/lib/news/types";
 import { copyText, downloadText } from "@/lib/news/download";
+import MailCallLogo from "./MailCallLogo";
 import type { NewsPhase } from "./useNewsStudio";
 
 type Props = {
@@ -332,10 +333,8 @@ export default function RevampStudio({
           </div>
         ) : (
           <div className="mx-auto flex w-full max-w-md flex-col items-center px-6 py-12 text-center">
-            <div className="grid h-14 w-14 place-items-center rounded-2xl border border-line bg-panel-2/70 text-[16px] font-semibold text-lime">
-              NR
-            </div>
-            <h2 className="mt-4 text-[17px] font-semibold tracking-tight text-chalk">Columnist Revamp Desk</h2>
+            <MailCallLogo size="lg" />
+            <h2 className="mt-4 text-[17px] font-semibold tracking-tight text-chalk">MailCall Columnist Desk</h2>
             <p className="mt-2 text-[12px] leading-relaxed text-fog">
               Select any story on the left. The studio scrapes the original article and delivers a text-only revamp with
               By Columnist, Heading, Sub Heading, Description, and Image Source (no AI image generation).

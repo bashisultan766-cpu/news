@@ -1,8 +1,9 @@
 /**
- * Conversational brain for the Newsroom & Revamp workspace.
+ * Conversational brain for MailCall Newspaper.
  *
- * Routes user messages + UI Newspaper/Category clicks through one unified
- * `planNewsResearch` planner (Gemini + deterministic fallback).
+ * Routes user messages + UI Newspaper/Category clicks through `planNewsResearch`
+ * using Gemini primary (15-key rotation) + Cloudflare Workers AI text fallback,
+ * with multilingual deterministic fallback.
  */
 
 import {
@@ -18,6 +19,7 @@ import type {
 } from "@/lib/news/types";
 import { geminiClient, type GeminiClient } from "@/server/brandingStudio/geminiClient";
 import { normalizeNewspaperId } from "./normalize";
+import { generateNewsJson } from "./textAi";
 
 const CLASSIFY_TIMEOUT_MS = 45_000;
 const DEFAULT_LIMIT = 10;
@@ -86,7 +88,10 @@ export type NewsChatContext = {
   seenStoryUrls?: readonly string[];
 };
 
-export type ClassifyDeps = { client?: GeminiClient };
+export type ClassifyDeps = {
+  client?: Pick<GeminiClient, "json">;
+  allowCloudflareFallback?: boolean;
+};
 
 const PLAN_SCHEMA: Record<string, unknown> = {
   type: "OBJECT",
@@ -118,6 +123,16 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function clean(value: unknown, max: number): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "";
+}
+
+function cleanReply(value: unknown, max = 4500): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, max);
 }
 
 function clampCount(value: unknown): number {
@@ -369,10 +384,14 @@ function storiesDigest(stories: readonly NewsStory[]): string {
   return stories
     .map((story) =>
       [
-        `#${story.rank} ${story.headline}`,
-        `Summary: ${clean(story.summary, 360)}`,
-        `Published: ${story.publishedLabel ?? story.publishedAt ?? "unknown"}`,
-        `Verification: ${story.verification.badge}`,
+        `#${story.rank} [${story.category}] ${story.headline}`,
+        `Criteria Score: ${
+          story.criteria
+            ? `${story.criteria.passedCount}/8 (${story.criteria.tier === "green" ? "Green Verified" : "Editorial Pick"})${story.criteria.rationale ? ` — ${story.criteria.rationale}` : ""}`
+            : story.verification.badge
+        }`,
+        `Summary: ${clean(story.summary, 420)}`,
+        `Published: ${story.publishedLabel ?? story.publishedAt ?? "unknown"} | Priority Channel: ${story.priorityChannel ? "Yes" : "No"}`,
         `Source: ${story.sourceName} — ${story.sourceUrl}`,
       ].join("\n"),
     )
@@ -394,14 +413,14 @@ function buildPrompt(input: NewsChatContext): string {
   const activeTopic = input.topic ? `\nACTIVE TOPIC: ${input.topic}` : "";
   const activeSubQueries = input.subQueries?.length ? `\nACTIVE SUB-QUERIES: ${input.subQueries.join(" | ")}` : "";
   return [
-    "You are the conversational brain of a U.S. inmate newspaper newsroom assistant.",
-    "Reply in the SAME language as the user (English, Spanish, or Roman Urdu). Be warm, concise and genuinely useful.",
+    "You are the senior editorial assistant for MailCall Newspaper (U.S. inmate print publication desk).",
+    "Reply in the EXACT same language & style as the user (English, Roman Urdu, Urdu script, or Spanish). Be direct, accurate, and genuinely helpful.",
     "",
     "MODES:",
-    "1. conversational_chat — greetings, small talk, capability questions.",
-    "2. contextual_qa — questions about the stories already on screen. Answer ONLY from supplied session data.",
-    "3. news_research — user wants news stories. Fix typos, strip filler, extract exact count (1-25, default 10), timeframe ('1h'|'24h'|'7d'|'30d'|'any'), and category from: " + categories + ", or 'custom' for any other topic.",
-    "4. revamp_story — user wants to revamp a story (#N or ordinal).",
+    "1. conversational_chat — greetings, small talk, tool/capability questions.",
+    "2. contextual_qa — ANY question, suitability check, comparison, or decision about the stories ALREADY ON SCREEN (e.g., 'Can we put these 10 stories in Real Estate?', 'Which of these fit Politics?', 'kya yeh 10 news real estate mein use kar sakte hain?', 'are these fresh?'). CRITICAL: Even when the question mentions another category (like Real Estate, Sports, Politics), if the user asks WHETHER/HOW the currently loaded stories can be used/placed there, choose `contextual_qa` (NOT `news_research`). In `reply`, give a clear verdict (Yes / No / Partial) plus story-by-story `#N` reasons grounded ONLY in the loaded stories and 8 inmate criteria.",
+    "3. news_research — user explicitly asks to fetch/search/find new or more stories. Fix typos, strip filler, extract count (1-25, default 10), timeframe ('1h'|'24h'|'7d'|'30d'|'any'), and category from: " + categories + ", or 'custom' for any other topic.",
+    "4. revamp_story — user asks to revamp/rewrite a specific story (#N or ordinal).",
     "",
     `CURRENT NEWSPAPER: ${paperObj.label} (${paperObj.id})`,
     `CURRENT CATEGORY: ${input.category}`,
@@ -462,6 +481,22 @@ function hasPriorResults(input: NewsChatContext): boolean {
   );
 }
 
+const ROMAN_URDU_QA_RE =
+  /\b(?:kya|kyun|kaise|konsi|kaun\s*si|batao|btayen|btao|samjhao|put\s+k[ae]r|use\s+k[ae]r|laga\s+sakt|daal\s+sakt|rakh\s+sakt|chal\s+sakt|fit\s+h|kar\s+sakt)\b|[\u0600-\u06FF]/i;
+const ENGLISH_QA_VERB_RE =
+  /\b(are|is|do|does|did|what|why|how|can|could|should|would|which|tell me|compare|explain|fit|suitable|relevant|evaluate|analyze|put|use)\b/i;
+const FETCH_COMMAND_RE =
+  /\b(give me|get me|find me|fetch|pull|search for|send me|show me)\b|\b\d{1,2}\s+(?:more|latest|new)\b/i;
+const STORY_REF_RE =
+  /\b(these|this|those|them|story|stories|article|articles|news|above|current|yeh|ye|inhe|inko|in\s*ko|in\s*mein|first|second|third|fourth|fifth|it)\b|#\s*\d+/i;
+
+function isQuestionAboutLoadedStories(message: string, hasStories: boolean, hasPillOverride: boolean): boolean {
+  if (!hasStories || hasPillOverride) return false;
+  if (FETCH_COMMAND_RE.test(message)) return false;
+  if (ROMAN_URDU_QA_RE.test(message) && (STORY_REF_RE.test(message) || /\?/.test(message))) return true;
+  return ENGLISH_QA_VERB_RE.test(message) && STORY_REF_RE.test(message);
+}
+
 function deterministicRaw(message: string, input: NewsChatContext): RawClassification {
   const lowered = message.toLowerCase();
 
@@ -470,9 +505,14 @@ function deterministicRaw(message: string, input: NewsChatContext): RawClassific
   }
   if (GREETING_RE.test(message)) return { mode: "conversational_chat" };
 
-  const asksQuestion = /\b(are|is|do|does|did|what|why|how|can|could|which|tell me|compare|explain)\b/i.test(message);
-  const refersToStories = /\b(these|this|those|story|stories|news|first|second|third|fourth|fifth|it)\b|#\s*\d+/i.test(message);
-  if (asksQuestion && refersToStories && !isFollowUpRequest(message, hasPriorResults(input))) {
+  if (
+    isQuestionAboutLoadedStories(
+      message,
+      input.stories.length > 0,
+      Boolean(input.categoryOverride),
+    ) &&
+    !isFollowUpRequest(message, hasPriorResults(input))
+  ) {
     return { mode: "contextual_qa" };
   }
 
@@ -551,7 +591,7 @@ function finalizePlan(raw: RawClassification, input: NewsChatContext): NewsResea
         (isChat
           ? chatFallback(message)
           : input.stories.length
-            ? groundedFreshnessReply(input.stories)
+            ? groundedFreshnessReply(message, input.stories)
             : qaFallback()),
     };
   }
@@ -663,12 +703,19 @@ function qaFallback(): string {
   return "I can only answer from the stories already in this session. Tell me which story number you mean, or run a fresh search.";
 }
 
-function groundedFreshnessReply(stories: readonly NewsStory[]): string {
+function groundedFreshnessReply(message: string, stories: readonly NewsStory[]): string {
+  const romanUrdu = ROMAN_URDU_QA_RE.test(message);
   const dated = stories.filter((story) => story.publishedLabel || story.publishedAt).slice(0, 6);
+  const green = stories.filter((story) => story.criteria?.allPassed === true).map((s) => `#${s.rank}`);
   if (dated.length === 0) {
-    return "I don't have publication timestamps for the stories in this session. Ask me to research the topic again.";
+    return romanUrdu
+      ? `Is waqt screen par ${stories.length} stories load hain (${green.length ? `Green 8/8: ${green.join(", ")}` : "Editorial Picks"}), lekin live AI text model abhi unavailable hai — thori der baad dubara poochein ya upar se category select karein.`
+      : "I don't have publication timestamps for the stories in this session. Ask me to research the topic again.";
   }
-  const lines = dated.map((story) => `#${story.rank} — ${story.publishedLabel ?? story.publishedAt}`);
+  const lines = dated.map((story) => `#${story.rank} (${story.publishedLabel ?? story.publishedAt}) — ${story.headline}`);
+  if (romanUrdu) {
+    return `Abhi screen par ${stories.length} stories maujood hain (${green.length ? `Green 8/8: ${green.join(", ")}` : "Editorial Picks"}):\n${lines.join("\n")}\nLive AI analysis ke liye check karein ke Gemini/Cloudflare text connection active hai.`;
+  }
   return `Yes — these are current. ${lines.join("; ")}. ${stories[0]?.verification.badge ?? ""}`.trim();
 }
 
@@ -699,19 +746,24 @@ export async function planNewsResearch(
   const message = input.message.trim();
   const context: NewsChatContext = { ...input, message };
   const client = deps.client ?? geminiClient;
+  const allowCloudflareFallback =
+    deps.allowCloudflareFallback ?? (deps.client ? false : true);
 
   let raw: RawClassification;
   try {
     const result = await withTimeout(
-      client.json<Record<string, unknown>>({
+      generateNewsJson<Record<string, unknown>>({
         name: "news intent",
         system:
-          "You are a precise newsroom intent router. Never invent facts. Return JSON only.",
+          "You are MailCall Newspaper's editorial assistant. Never invent facts. Return valid JSON only.",
         prompt: buildPrompt(context),
         schema: PLAN_SCHEMA,
         temperature: 0.25,
-        maxOutputTokens: 1800,
+        maxOutputTokens: 2400,
         parse: (parsed) => asRecord(parsed) ?? null,
+        diagnose: () => "Unable to classify newsroom chat intent.",
+        client,
+        allowCloudflareFallback,
       }),
       CLASSIFY_TIMEOUT_MS,
     );
@@ -719,7 +771,7 @@ export async function planNewsResearch(
     const row = result.value;
     raw = {
       mode: pickMode(row.mode),
-      reply: clean(row.reply, 1400),
+      reply: cleanReply(row.reply, 4500),
       category: clean(row.category, 60).toLowerCase(),
       topic: clean(row.topic, 240),
       subQueries: Array.isArray(row.subQueries)

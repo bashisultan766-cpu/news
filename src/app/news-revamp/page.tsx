@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import NewsStudio from "@/components/news/NewsStudio";
 
 export const metadata: Metadata = {
-  title: "News Revamp Agent — Brand Forge",
+  title: "MailCall Newspaper — Editorial & Columnist Desk",
   description:
-    "Verified multi-region news research, editorial rewrites and freshly generated cover and inline visuals.",
+    "U.S. inmate newspaper research across Global, Urban, Spanish, and Sports editions with 8-point suitability verification and columnist revamps.",
 };
 
 export default function NewsRevampPage() {

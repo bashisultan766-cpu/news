@@ -19,6 +19,7 @@ import {
   columnistForCategory,
   newspaperById,
 } from "@/lib/news/types";
+import MailCallLogo from "./MailCallLogo";
 import NewsSessionRail from "./NewsSessionRail";
 import NewsStoryCard from "./NewsStoryCard";
 import RevampStudio from "./RevampStudio";
@@ -357,7 +358,7 @@ function MessageRow({
   return (
     <div className="flex justify-start">
       <div className={`w-full max-w-[96%] rounded-2xl ${isError ? "border border-red-400/20 bg-red-500/[0.05] px-3 py-2.5" : "border border-white/[0.06] bg-white/[0.02] px-3.5 py-3 backdrop-blur"}`}>
-        <p className={`text-[12.5px] leading-relaxed ${isError ? "text-red-200" : "text-fog"}`}>
+        <p className={`whitespace-pre-line text-[12.5px] leading-relaxed ${isError ? "text-red-200" : "text-fog"}`}>
           {message.content}
         </p>
 
@@ -459,7 +460,7 @@ function Composer({
       <div className="mx-auto w-full max-w-3xl">
         <div className="flex items-end gap-2 rounded-2xl border border-white/[0.1] bg-[rgba(18,20,28,0.82)] p-2 shadow-[0_20px_50px_rgba(0,0,0,0.4)] backdrop-blur-xl transition focus-within:border-lime/40">
           <label htmlFor="news-composer" className="sr-only">
-            Message the Newsroom Agent
+            Message MailCall Newspaper AI
           </label>
           <textarea
             id="news-composer"
@@ -502,13 +503,18 @@ export default function NewsStudio() {
   const [railOpen, setRailOpen] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [deskExpanded, setDeskExpanded] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const chat = studio.chat;
   const hasMessages = Boolean(chat && chat.messages.length > 0);
 
   useEffect(() => {
+    if (!hasMessages && !studio.pendingMessage && !studio.error) {
+      scrollRef.current?.scrollTo({ top: 0 });
+      return;
+    }
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [chat?.messages.length, studio.pendingMessage, studio.phase, studio.error]);
+  }, [hasMessages, chat?.messages.length, studio.pendingMessage, studio.phase, studio.error]);
 
   useEffect(() => {
     if (studio.phase === "revamping") setStudioOpen(true);
@@ -604,11 +610,14 @@ export default function NewsStudio() {
         <header className="shrink-0 border-b border-white/[0.08] bg-[rgba(12,14,20,0.78)] px-3 py-2.5 backdrop-blur-xl sm:px-5">
           <div className="mx-auto flex w-full max-w-[1800px] flex-wrap items-center gap-2">
             <div className="flex min-w-0 items-center gap-2.5">
-              <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-lime/35 bg-gradient-to-br from-lime/20 to-emerald-400/10 text-[11px] font-bold text-lime">
-                NR
-              </span>
+              <MailCallLogo size="sm" />
               <div className="min-w-0">
-                <h1 className="truncate text-[13px] font-bold tracking-tight text-chalk">Newsroom &amp; Revamp</h1>
+                <div className="flex items-center gap-2">
+                  <h1 className="truncate text-[13px] font-bold tracking-tight text-chalk">MailCall Newspaper</h1>
+                  <span className="hidden rounded-full border border-red-500/35 bg-red-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-red-300 sm:inline">
+                    Print Desk
+                  </span>
+                </div>
                 <p className="truncate text-[10px] text-dim">
                   {activePaper.label} · {activeCatLabel}
                 </p>
@@ -646,28 +655,28 @@ export default function NewsStudio() {
 
         <div className="grid min-h-0 flex-1 xl:grid-cols-[minmax(0,1fr)_minmax(430px,42%)]">
           <section className="flex min-h-0 flex-col">
-            <div className="shrink-0 border-b border-white/[0.08] bg-[rgba(9,10,15,0.68)] px-3 py-2.5 sm:px-6">
-              <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-1.5" role="group" aria-label="Newspapers">
-                {NEWSPAPERS.map((paper) => (
-                  <button
-                    key={paper.id}
-                    type="button"
-                    disabled={studio.busy}
-                    data-active={studio.newspaper === paper.id}
-                    onClick={() => {
-                      studio.selectNewspaper(paper.id);
-                      if (hasMessages) setDeskExpanded(true);
-                    }}
-                    className={`rounded-xl border px-3 py-1.5 text-[11px] font-semibold transition ${
-                      studio.newspaper === paper.id
-                        ? "border-lime/55 bg-lime/15 text-lime"
-                        : "border-white/[0.08] bg-white/[0.03] text-fog hover:border-white/20 hover:text-chalk"
-                    }`}
-                  >
-                    {paper.label}
-                  </button>
-                ))}
-                {hasMessages ? (
+            {hasMessages ? (
+              <div className="shrink-0 border-b border-white/[0.08] bg-[rgba(9,10,15,0.68)] px-3 py-2.5 sm:px-6">
+                <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-1.5" role="group" aria-label="Newspapers">
+                  {NEWSPAPERS.map((paper) => (
+                    <button
+                      key={paper.id}
+                      type="button"
+                      disabled={studio.busy}
+                      data-active={studio.newspaper === paper.id}
+                      onClick={() => {
+                        studio.selectNewspaper(paper.id);
+                        setDeskExpanded(true);
+                      }}
+                      className={`rounded-xl border px-3 py-1.5 text-[11px] font-semibold transition ${
+                        studio.newspaper === paper.id
+                          ? "border-lime/55 bg-lime/15 text-lime"
+                          : "border-white/[0.08] bg-white/[0.03] text-fog hover:border-white/20 hover:text-chalk"
+                      }`}
+                    >
+                      {paper.label}
+                    </button>
+                  ))}
                   <button
                     type="button"
                     onClick={() => setDeskExpanded((value) => !value)}
@@ -676,23 +685,23 @@ export default function NewsStudio() {
                   >
                     {deskExpanded ? "Hide 20 Categories ▲" : "All 20 Categories ▾"}
                   </button>
+                </div>
+
+                {deskExpanded ? (
+                  <div className="mx-auto mt-3 max-h-[52vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-white/[0.08] bg-black/40 p-3.5">
+                    <NewspaperAndCategoryDesk
+                      newspaper={studio.newspaper}
+                      category={studio.category}
+                      busy={studio.busy}
+                      onSelectNewspaper={studio.selectNewspaper}
+                      onSelectCategory={pickCategory}
+                    />
+                  </div>
                 ) : null}
               </div>
+            ) : null}
 
-              {hasMessages && deskExpanded ? (
-                <div className="mx-auto mt-3 max-h-[52vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-white/[0.08] bg-black/40 p-3.5">
-                  <NewspaperAndCategoryDesk
-                    newspaper={studio.newspaper}
-                    category={studio.category}
-                    busy={studio.busy}
-                    onSelectNewspaper={studio.selectNewspaper}
-                    onSelectCategory={pickCategory}
-                  />
-                </div>
-              ) : null}
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-6">
+            <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-6">
               <div className="mx-auto w-full max-w-3xl">
                 {hasMessages && chat ? (
                   <div className="space-y-6">
@@ -762,7 +771,7 @@ export default function NewsStudio() {
               hint={
                 revamping
                   ? "Columnist revamp in progress…"
-                  : `Search any topic in ${activePaper.label}, or say "revamp #1"…`
+                  : `Ask about these stories, search in ${activePaper.label}, or say "revamp #1"…`
               }
             />
           </section>
@@ -791,8 +800,8 @@ export default function NewsStudio() {
           <div className="glass-panel relative z-10 w-full max-w-md p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h2 className="text-[13px] font-semibold text-chalk">Newsroom Engine Status</h2>
-                <p className="mt-0.5 text-[10px] text-dim">Research &amp; text-model diagnostics</p>
+                <h2 className="text-[13px] font-semibold text-chalk">MailCall Newspaper · Engine Status</h2>
+                <p className="mt-0.5 text-[10px] text-dim">Research &amp; text-model failover diagnostics</p>
               </div>
               <button type="button" className="text-dim transition hover:text-chalk" onClick={() => setSettingsOpen(false)} aria-label="Close">✕</button>
             </div>
