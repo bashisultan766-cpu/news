@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "next dev",
-    "dev:all": "concurrently -k -n next,research -c cyan,green \"npm run dev\" \"npm run research:serve\"",
+    "dev:all": "node scripts/dev-all.mjs",
     "build": "next build",
     "start": "next start",
     "research:setup": "node scripts/setup-research.mjs",

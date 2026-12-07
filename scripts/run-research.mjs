@@ -42,8 +42,22 @@ child.on("exit", (code, signal) => {
   else process.exit(code ?? 0);
 });
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    if (!child.killed) child.kill(signal);
-  });
+function stopChild(signal = "SIGTERM") {
+  if (!child.killed) {
+    try {
+      child.kill(signal);
+    } catch {
+      // Ignore child exit race during teardown.
+    }
+  }
 }
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => stopChild(signal));
+}
+
+process.on("message", (message) => {
+  if (message === "shutdown") stopChild("SIGTERM");
+});
+
+process.on("disconnect", () => stopChild("SIGTERM"));
