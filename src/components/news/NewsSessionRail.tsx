@@ -3,7 +3,7 @@
 /** Newsroom session rail — mirrors the Branding Studio rail architecture. */
 
 import { useState } from "react";
-import type { NewsChatSummary } from "@/lib/news/types";
+import { newspaperById, type NewsChatSummary } from "@/lib/news/types";
 
 type Props = {
   summaries: NewsChatSummary[];
@@ -140,6 +140,7 @@ export default function NewsSessionRail({
                         </span>
                         {collapsed ? null : (
                           <span className="mono-code mt-0.5 block text-dim">
+                            {(item.newspaper ? `${newspaperById(item.newspaper)?.shortLabel ?? "Global"} · ` : "")}
                             {relative(item.updatedAt)} · {item.storyCount} stories
                           </span>
                         )}

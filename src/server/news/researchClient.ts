@@ -1,15 +1,13 @@
 /**
  * Typed client for the persistent FastAPI research engine.
- *
- * The engine is a local dependency, not a provider: connection failures are
- * reported as an actionable "run npm run research:serve" state. Every payload
- * is normalised before it reaches a route or the UI.
  */
 
 import { BrandingError } from "@/server/brandingStudio/errors";
 import type {
+  NewsEngineStatus,
   NewsSearchStats,
   NewsStory,
+  NewspaperId,
 } from "@/lib/news/types";
 import {
   isRecord,
@@ -23,6 +21,7 @@ import {
 } from "./config";
 
 export type EngineSearchResult = {
+  newspaper?: NewspaperId;
   category: string;
   categoryLabel: string;
   region: string;
@@ -53,6 +52,7 @@ export type ScrapedArticle = {
   publishedAt?: string;
   excerpt: string;
   coverImage: ScrapedImage | null;
+  imageCredit: string;
   images: ScrapedImage[];
   sections: { heading: string; paragraphs: string[] }[];
   paragraphs: { index: number; text: string }[];
@@ -162,23 +162,29 @@ function normalizeStats(value: unknown): NewsSearchStats | undefined {
   for (const key of keys) {
     stats[key] = Math.max(0, Math.floor(finite(value[key]) ?? 0));
   }
+  if (value.priorityHits !== undefined) {
+    stats.priorityHits = Math.max(0, Math.floor(finite(value.priorityHits) ?? 0));
+  }
   return stats;
+}
+
+function asNewspaper(value: unknown): NewspaperId | undefined {
+  return value === "global" || value === "urban" || value === "spanish" || value === "sports"
+    ? value
+    : undefined;
 }
 
 export async function searchNews(
   input: {
     query?: string;
+    newspaper?: NewspaperId;
     category?: string;
     region?: string;
     language?: string;
     limit?: number;
-    /** Engine mode: full category desk, or custom topic search. */
     mode?: "category_desk" | "custom";
-    /** Sub-queries for the active topic. */
     subQueries?: string[];
-    /** Source URLs already shown; excluded from results. */
     excludeUrls?: string[];
-    /** Freshness hint; ordering is always latest-first, count always filled. */
     timeframe?: string;
   },
   signal?: AbortSignal,
@@ -187,14 +193,15 @@ export async function searchNews(
     "/api/news/search",
     {
       ...(input.query ? { query: input.query.slice(0, 300) } : {}),
-      category: input.category ?? "global",
+      newspaper: input.newspaper ?? "global",
+      category: input.category ?? "inmate-news",
       ...(input.region ? { region: input.region } : {}),
       ...(input.language ? { language: input.language } : {}),
       ...(input.mode ? { mode: input.mode } : {}),
       ...(input.subQueries?.length ? { subQueries: input.subQueries.slice(0, 4) } : {}),
       ...(input.excludeUrls?.length ? { excludeUrls: input.excludeUrls.slice(0, 500) } : {}),
       ...(input.timeframe ? { timeframe: input.timeframe } : {}),
-      limit: Math.max(1, Math.min(25, input.limit ?? 5)),
+      limit: Math.max(1, Math.min(25, input.limit ?? 10)),
     },
     newsSearchTimeoutMs(),
     signal,
@@ -202,9 +209,10 @@ export async function searchNews(
 
   const stories = normalizeStories(payload.stories);
   return {
-    category: typeof payload.category === "string" ? payload.category : input.category ?? "global",
-    categoryLabel: typeof payload.categoryLabel === "string" ? payload.categoryLabel : "Global",
-    region: typeof payload.region === "string" ? payload.region : input.region ?? "wt-wt",
+    newspaper: asNewspaper(payload.newspaper) ?? input.newspaper ?? "global",
+    category: typeof payload.category === "string" ? payload.category : input.category ?? "inmate-news",
+    categoryLabel: typeof payload.categoryLabel === "string" ? payload.categoryLabel : "Inmate News",
+    region: typeof payload.region === "string" ? payload.region : input.region ?? "us-en",
     regionLabel: typeof payload.regionLabel === "string" ? payload.regionLabel : undefined,
     language: typeof payload.language === "string" ? payload.language : undefined,
     query: typeof payload.query === "string" ? payload.query : input.query ?? "",
@@ -282,14 +290,21 @@ export async function scrapeNews(
     );
   }
 
+  const siteName = typeof payload.siteName === "string" ? payload.siteName.slice(0, 160) : "";
+  const imageCredit =
+    typeof payload.imageCredit === "string" && payload.imageCredit.trim()
+      ? payload.imageCredit.trim().slice(0, 160)
+      : siteName || "Original Publisher";
+
   return {
     url: parsedUrl,
     title: typeof payload.title === "string" ? payload.title.slice(0, 400) : "",
-    siteName: typeof payload.siteName === "string" ? payload.siteName.slice(0, 160) : "",
+    siteName,
     byline: typeof payload.byline === "string" ? payload.byline.slice(0, 200) : "",
     publishedAt: typeof payload.publishedAt === "string" ? payload.publishedAt.slice(0, 60) : undefined,
     excerpt: typeof payload.excerpt === "string" ? payload.excerpt.slice(0, 600) : "",
     coverImage: cover,
+    imageCredit,
     images,
     sections,
     paragraphs,
@@ -299,12 +314,7 @@ export async function scrapeNews(
   };
 }
 
-export async function researchEngineStatus(signal?: AbortSignal): Promise<{
-  online: boolean;
-  version?: string;
-  crawl4ai?: boolean;
-  message?: string;
-}> {
+export async function researchEngineStatus(signal?: AbortSignal): Promise<NewsEngineStatus> {
   try {
     const response = await fetch(`${researchEngineUrl()}/health`, {
       signal: timeoutSignal(signal, 1_800),
@@ -321,6 +331,10 @@ export async function researchEngineStatus(signal?: AbortSignal): Promise<{
       online: true,
       version: typeof payload.version === "string" ? payload.version : undefined,
       crawl4ai: payload.crawl4ai === true,
+      scrapling: payload.scrapling === true,
+      trafilatura: payload.trafilatura === true,
+      googlenewsdecoder: payload.googlenewsdecoder === true,
+      agentReach: payload.agentReach === true,
     };
   } catch {
     return {

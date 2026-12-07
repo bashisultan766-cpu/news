@@ -1,21 +1,23 @@
 "use client";
 
-/** State and networking for the News Revamp Agent. */
+/** State and networking for the Newsroom & Columnist Revamp workspace. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { readSse } from "@/components/branding/sse";
-import type {
-  NewsChatAction,
-  NewsChatGetResponse,
-  NewsChatMessage,
-  NewsChatSession,
-  NewsChatSummary,
-  NewsRevampTarget,
-  NewsStatusResponse,
-  NewsStory,
-  RevampArticle,
-  RevampArticlePreview,
-  RevampStage,
+import {
+  newspaperById,
+  type NewsChatAction,
+  type NewsChatGetResponse,
+  type NewsChatMessage,
+  type NewsChatSession,
+  type NewsChatSummary,
+  type NewsRevampTarget,
+  type NewsStatusResponse,
+  type NewsStory,
+  type NewspaperId,
+  type RevampArticle,
+  type RevampArticlePreview,
+  type RevampStage,
 } from "@/lib/news/types";
 
 export type NewsPhase = "booting" | "idle" | "researching" | "revamping";
@@ -30,13 +32,20 @@ export type NewsStudioApi = {
   stage: RevampStage | null;
   preview: RevampArticlePreview | null;
   article: RevampArticle | null;
+  newspaper: NewspaperId;
   category: string;
   pendingMessage: string | null;
   activeTarget: NewsRevampTarget | null;
   featuredStory: NewsStory | null;
-  sendMessage: (message: string, categoryOverride?: string, editMessageId?: string) => Promise<void>;
+  selectNewspaper: (id: NewspaperId) => void;
+  sendMessage: (
+    message: string,
+    categoryOverride?: string,
+    editMessageId?: string,
+    newspaperOverride?: NewspaperId,
+  ) => Promise<void>;
   editMessage: (messageId: string, message: string) => Promise<void>;
-  researchCategory: (id: string) => void;
+  researchCategory: (id: string, newspaperOverride?: NewspaperId) => void;
   revampStory: (target: NewsRevampTarget, story?: NewsStory) => void;
   retryRevamp: () => void;
   cancelRevamp: () => void;
@@ -61,6 +70,7 @@ function summaryOf(chat: NewsChatSession): NewsChatSummary {
   return {
     id: chat.id,
     title: chat.title,
+    newspaper: chat.newspaper,
     messageCount: chat.messages.length,
     storyCount: chat.latestStories.length,
     updatedAt: chat.updatedAt,
@@ -71,9 +81,7 @@ function localRevampMessage(article: RevampArticle, target: NewsRevampTarget): N
   return {
     id: `msg_local_${article.id.replace(/^revamp_/, "")}`.slice(0, 90),
     role: "assistant",
-    content: `Revamp ready: “${article.headline}”. The cover and ${Math.max(0, article.images.length - 1)} inline visual${
-      article.images.length - 1 === 1 ? "" : "s"
-    } are in the studio.`,
+    content: `Revamp ready by ${article.columnistName}: “${article.heading}”.`,
     at: new Date().toISOString(),
     kind: "revamp",
     revampTarget: target,
@@ -89,7 +97,8 @@ export function useNewsStudio(): NewsStudioApi {
   const [stage, setStage] = useState<RevampStage | null>(null);
   const [preview, setPreview] = useState<RevampArticlePreview | null>(null);
   const [article, setArticle] = useState<RevampArticle | null>(null);
-  const [category, setCategory] = useState("global");
+  const [newspaper, setNewspaper] = useState<NewspaperId>("global");
+  const [category, setCategory] = useState("inmate-news");
   const [pendingMessage, setPendingMessage] = useState<string | null>(null);
   const [activeTarget, setActiveTarget] = useState<NewsRevampTarget | null>(null);
 
@@ -113,11 +122,10 @@ export function useNewsStudio(): NewsStudioApi {
       const payload = await readJson<NewsStatusResponse>(response);
       if (payload) setStatus(payload);
     } catch {
-      // Status is advisory; a failed probe must never block the workspace.
+      // Advisory status only.
     }
   }, []);
 
-  /** Re-sync the visible session after the server reports it is stale. */
   const adoptLatestChat = useCallback(async () => {
     try {
       const response = await fetch("/api/news/chat", { cache: "no-store" });
@@ -130,13 +138,14 @@ export function useNewsStudio(): NewsStudioApi {
       setStage(null);
       setActiveTarget(null);
       if (payload.chat) {
+        setNewspaper(payload.chat.newspaper ?? "global");
         setCategory(payload.chat.category);
         setArticle(payload.chat.revamps[0] ?? null);
       } else {
         setArticle(null);
       }
     } catch {
-      // Re-sync is advisory; the current session stays visible if it fails.
+      // Keep current view if re-sync fails.
     }
   }, []);
 
@@ -155,6 +164,7 @@ export function useNewsStudio(): NewsStudioApi {
             setChat(payload.chat);
             setChats(payload.chats);
             if (payload.chat) {
+              setNewspaper(payload.chat.newspaper ?? "global");
               setCategory(payload.chat.category);
               if (payload.chat.revamps[0]) setArticle(payload.chat.revamps[0]);
             }
@@ -199,7 +209,8 @@ export function useNewsStudio(): NewsStudioApi {
       lastTargetRef.current = null;
       lastStoryRef.current = null;
       setArticle(payload.chat?.revamps[0] ?? null);
-      setCategory(payload.chat?.category ?? "global");
+      setNewspaper(payload.chat?.newspaper ?? "global");
+      setCategory(payload.chat?.category ?? "inmate-news");
     } catch {
       setError("That session could not be loaded.");
     } finally {
@@ -211,7 +222,7 @@ export function useNewsStudio(): NewsStudioApi {
     async (target: NewsRevampTarget, options?: { story?: NewsStory; chatId?: string }) => {
       const chatId = options?.chatId ?? chat?.id;
       if (!chatId) {
-        setError("Pull a verified story before revamping it.");
+        setError("Fetch stories before revamping one.");
         return;
       }
       abortRef.current?.abort();
@@ -223,7 +234,7 @@ export function useNewsStudio(): NewsStudioApi {
       setError(null);
       setPreview(null);
       setArticle(null);
-      setStage({ stage: "scrape", label: "Starting the revamp…" });
+      setStage({ stage: "scrape", label: "Starting columnist revamp…" });
       setPhase("revamping");
       let completed = false;
 
@@ -235,6 +246,7 @@ export function useNewsStudio(): NewsStudioApi {
             chatId,
             storyId: target.storyId,
             rank: target.rank,
+            newspaper: options?.story?.newspaper ?? newspaper,
             ...(options?.story ? { story: options.story } : {}),
           }),
           signal: controller.signal,
@@ -271,7 +283,7 @@ export function useNewsStudio(): NewsStudioApi {
               const hasMessage = current.messages.some((item) => item.id === message.id);
               return {
                 ...current,
-                revamps: already ? current.revamps : [payload.article!, ...current.revamps].slice(0, 6),
+                revamps: already ? current.revamps : [payload.article!, ...current.revamps].slice(0, 12),
                 messages: hasMessage ? current.messages : [...current.messages, message].slice(-120),
               };
             });
@@ -297,13 +309,20 @@ export function useNewsStudio(): NewsStudioApi {
         setStage(null);
       }
     },
-    [adoptLatestChat, chat?.id, refreshStatus],
+    [adoptLatestChat, chat?.id, newspaper, refreshStatus],
   );
 
   const sendMessage = useCallback(
-    async (raw: string, categoryOverride?: string, editMessageId?: string) => {
+    async (
+      raw: string,
+      categoryOverride?: string,
+      editMessageId?: string,
+      newspaperOverride?: NewspaperId,
+    ) => {
       const message = raw.trim();
       if (!message || phase !== "idle") return;
+      const targetPaper = newspaperOverride ?? newspaper;
+      const paperMeta = newspaperById(targetPaper);
       setError(null);
       setPendingMessage(message);
       setPhase("researching");
@@ -317,8 +336,8 @@ export function useNewsStudio(): NewsStudioApi {
           body: JSON.stringify({
             ...(chat?.id ? { chatId: chat.id } : {}),
             message,
-            // Only an explicitly clicked category pill passes categoryOverride.
-            // Typed messages never carry a sticky pill; typed topics always win.
+            newspaper: targetPaper,
+            ...(paperMeta ? { region: paperMeta.region, language: paperMeta.language } : {}),
             ...(categoryOverride ? { categoryOverride } : {}),
             ...(editMessageId ? { editMessageId } : {}),
           }),
@@ -327,6 +346,7 @@ export function useNewsStudio(): NewsStudioApi {
         if (payload?.chat) {
           activeChatId = payload.chat.id;
           setChat(payload.chat);
+          setNewspaper(payload.chat.newspaper ?? targetPaper);
           setCategory(payload.chat.category);
           upsertSummary(payload.chat);
         }
@@ -353,7 +373,7 @@ export function useNewsStudio(): NewsStudioApi {
         void revamp(nextAction.target, activeChatId ? { chatId: activeChatId } : undefined);
       }
     },
-    [chat?.id, phase, revamp, upsertSummary],
+    [chat?.id, newspaper, phase, revamp, upsertSummary],
   );
 
   const editMessage = useCallback(
@@ -363,14 +383,20 @@ export function useNewsStudio(): NewsStudioApi {
     [sendMessage],
   );
 
+  const selectNewspaper = useCallback((id: NewspaperId) => {
+    setNewspaper(id);
+  }, []);
+
   const researchCategory = useCallback(
-    (id: string) => {
+    (id: string, newspaperOverride?: NewspaperId) => {
       if (phase !== "idle") return;
+      const targetPaper = newspaperOverride ?? newspaper;
+      if (newspaperOverride) setNewspaper(newspaperOverride);
       setCategory(id);
-      // Explicit pill click: trigger a category-feed fetch via categoryOverride.
-      void sendMessage(`Get me today's top 5 verified news.`, id);
+      const paperLabel = newspaperById(targetPaper)?.label ?? "Global Newspaper";
+      void sendMessage(`Get me 10 latest stories in ${paperLabel} for category ${id}.`, id, undefined, targetPaper);
     },
-    [phase, sendMessage],
+    [newspaper, phase, sendMessage],
   );
 
   const revampStory = useCallback(
@@ -413,30 +439,35 @@ export function useNewsStudio(): NewsStudioApi {
       if (!response.ok) return;
       const updated = await readJson<NewsChatSession>(response);
       if (!updated) return;
-      setChats((current) => current.map((item) => (item.id === id
-        ? { ...item, title: updated.title, updatedAt: updated.updatedAt }
-        : item)));
+      setChats((current) =>
+        current.map((item) =>
+          item.id === id ? { ...item, title: updated.title, updatedAt: updated.updatedAt } : item,
+        ),
+      );
       setChat((current) => (current?.id === id ? updated : current));
     } catch {
-      // A failed rename leaves the local title unchanged.
+      // Ignore rename failure.
     }
   }, []);
 
-  const deleteChat = useCallback(async (id: string) => {
-    try {
-      const response = await fetch(`/api/news/chat/${encodeURIComponent(id)}`, { method: "DELETE" });
-      if (!response.ok) return;
-      setChats((current) => current.filter((item) => item.id !== id));
-      if (chat?.id === id) {
-        setChat(null);
-        setArticle(null);
-        setPreview(null);
-        setStage(null);
+  const deleteChat = useCallback(
+    async (id: string) => {
+      try {
+        const response = await fetch(`/api/news/chat/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (!response.ok) return;
+        setChats((current) => current.filter((item) => item.id !== id));
+        if (chat?.id === id) {
+          setChat(null);
+          setArticle(null);
+          setPreview(null);
+          setStage(null);
+        }
+      } catch {
+        // Ignore delete failure.
       }
-    } catch {
-      // A failed deletion leaves the rail unchanged.
-    }
-  }, [chat?.id]);
+    },
+    [chat?.id],
+  );
 
   const newSession = useCallback(() => {
     abortRef.current?.abort();
@@ -449,7 +480,8 @@ export function useNewsStudio(): NewsStudioApi {
     setStage(null);
     setActiveTarget(null);
     setError(null);
-    setCategory("global");
+    setNewspaper("global");
+    setCategory("inmate-news");
     setPhase("idle");
   }, []);
 
@@ -467,10 +499,12 @@ export function useNewsStudio(): NewsStudioApi {
     stage,
     preview,
     article,
+    newspaper,
     category,
     pendingMessage,
     activeTarget,
     featuredStory,
+    selectNewspaper,
     sendMessage,
     editMessage,
     researchCategory,

@@ -1,6 +1,6 @@
 "use client";
 
-/** Right-hand media studio: rewrite progress, generated cover and inline visuals. */
+/** Right-hand Columnist Revamp Studio: text-only editorial revamp + Image Source (zero AI image generation). */
 
 import { useState } from "react";
 import type {
@@ -8,21 +8,21 @@ import type {
   NewsStory,
   RevampArticle,
   RevampArticlePreview,
-  RevampBlock,
-  RevampImage,
   RevampStage,
 } from "@/lib/news/types";
-import { copyText, downloadImage, downloadText } from "@/lib/news/download";
+import { copyText, downloadText } from "@/lib/news/download";
 import type { NewsPhase } from "./useNewsStudio";
 
 type Props = {
   article: RevampArticle | null;
   preview: RevampArticlePreview | null;
+  revamps?: readonly RevampArticle[];
   stage: RevampStage | null;
   phase: NewsPhase;
   error: string | null;
   activeTarget: NewsRevampTarget | null;
   featuredStory: NewsStory | null;
+  onSelectArticle?: (article: RevampArticle) => void;
   onRevamp: (target: NewsRevampTarget, story: NewsStory) => void;
   onRetry: () => void;
   onCancel: () => void;
@@ -31,78 +31,25 @@ type Props = {
 };
 
 const STAGES: { id: RevampStage["stage"]; label: string }[] = [
-  { id: "scrape", label: "Extract" },
-  { id: "rewrite", label: "Rewrite" },
-  { id: "vision", label: "Vision" },
-  { id: "render", label: "Render" },
+  { id: "scrape", label: "Scrape Original" },
+  { id: "rewrite", label: "Columnist Revamp" },
 ];
 
-function fileBase(article: RevampArticle, suffix: string): string {
-  return `${article.headline.slice(0, 70)}-${suffix}`;
-}
-
-function formatDate(value: string): string {
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return "";
-  return parsed.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
-}
-
-function VisionDetails({ images }: { images: RevampImage[] }) {
-  if (images.length === 0) return null;
-  return (
-    <details className="mt-8 rounded-xl border border-line bg-panel-2/50">
-      <summary className="cursor-pointer list-none px-4 py-3 text-[11px] font-medium text-fog marker:hidden">
-        How the {images.length} visual{images.length === 1 ? " was" : "s were"} rebuilt
-      </summary>
-      <div className="space-y-4 border-t border-line px-4 py-4">
-        {images.map((image, index) => (
-          <div key={image.id} className="rounded-lg border border-line bg-canvas/70 p-3">
-            <div className="flex flex-wrap items-center gap-2 text-[10px] text-dim">
-              <span className="font-semibold text-fog">
-                Visual {index + 1} · {image.role}
-              </span>
-              <span>
-                · {image.mode === "reference_edit" ? "Reference edit" : "Vision-guided fallback"}
-              </span>
-              {image.scene?.cameraFraming ? <span>· {image.scene.cameraFraming}</span> : null}
-              {image.scene?.lighting ? <span>· {image.scene.lighting}</span> : null}
-            </div>
-            <p className="mt-2 max-h-52 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-fog">
-              {image.prompt || "No prompt was retained for this visual."}
-            </p>
-            {image.original?.url ? (
-              <a
-                href={image.original.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-2 inline-block text-[10px] text-dim underline-offset-2 hover:text-chalk hover:underline"
-              >
-                Original source visual ↗
-              </a>
-            ) : null}
-          </div>
-        ))}
-        <p className="text-[10px] leading-relaxed text-dim">
-          Every visual is rebuilt from the original source image as a direct reference edit, or from an
-          objective vision description when no usable reference exists. Composition, subjects and setting are
-          preserved; no props or scene elements are invented. The original frame is never copied or republished.
-        </p>
-      </div>
-    </details>
-  );
+function fileBase(article: RevampArticle): string {
+  return article.heading.slice(0, 70) || "revamp";
 }
 
 function StageRail({ stage }: { stage: RevampStage | null }) {
   const activeIndex = stage ? STAGES.findIndex((item) => item.id === stage.stage) : -1;
   return (
-    <ol className="mt-5 grid grid-cols-4 gap-1.5" aria-label="Revamp progress">
+    <ol className="mt-5 grid grid-cols-2 gap-2" aria-label="Revamp progress">
       {STAGES.map((item, index) => {
         const done = activeIndex > index;
         const active = activeIndex === index;
         return (
           <li
             key={item.id}
-            className={`rounded-lg border px-2 py-1.5 text-center text-[10px] font-medium transition-colors ${
+            className={`rounded-lg border px-3 py-2 text-center text-[10.5px] font-medium transition-colors ${
               active
                 ? "border-lime/50 bg-lime/10 text-lime"
                 : done
@@ -110,7 +57,7 @@ function StageRail({ stage }: { stage: RevampStage | null }) {
                   : "border-line bg-panel-2/50 text-dim"
             }`}
           >
-            <span aria-hidden="true" className="mr-1">{done ? "✓" : active ? "•" : "○"}</span>
+            <span aria-hidden="true" className="mr-1.5">{done ? "✓" : active ? "•" : "○"}</span>
             {item.label}
           </li>
         );
@@ -119,78 +66,45 @@ function StageRail({ stage }: { stage: RevampStage | null }) {
   );
 }
 
-function DownloadButton({ url, name, label }: { url: string; name: string; label: string }) {
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  return (
-    <button
-      type="button"
-      disabled={busy}
-      onClick={() => {
-        setBusy(true);
-        setFailed(false);
-        void downloadImage(url, name)
-          .catch(() => setFailed(true))
-          .finally(() => setBusy(false));
-      }}
-      className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-black/55 px-2 py-1 text-[10px] font-medium text-chalk backdrop-blur transition hover:border-white/30 hover:bg-black/70 disabled:opacity-60"
-    >
-      {failed ? "Retry download" : busy ? "Downloading…" : label}
-    </button>
-  );
-}
-
-function PreviewBody({ preview }: { preview: RevampArticlePreview }) {
-  return (
-    <div className="studio-enter">
-      <h1 className="mt-5 text-balance text-[24px] font-semibold leading-tight tracking-tight text-chalk">
-        {preview.headline}
-      </h1>
-      {preview.dek ? <p className="mt-2 text-[13px] leading-relaxed text-fog">{preview.dek}</p> : null}
-      <div className="mt-6 space-y-4 border-t border-line pt-5">
-        {preview.blocks.slice(0, 4).map((block, index) =>
-          block.type === "heading" ? (
-            <h2 key={index} className="text-[14px] font-semibold text-chalk">{block.text}</h2>
-          ) : block.type === "paragraph" ? (
-            <p key={index} className="text-[12.5px] leading-relaxed text-fog">{block.text}</p>
-          ) : null,
-        )}
-      </div>
-    </div>
-  );
+function formatFormattedCopy(article: RevampArticle): string {
+  const mediaPart = article.imageSource.url
+    ? `${article.imageSource.url} · Article: ${article.imageSource.pageUrl}`
+    : article.imageSource.pageUrl;
+  return [
+    "Revamp",
+    `By Columnist: ${article.columnistName} (${article.columnistBeat})`,
+    `Heading: ${article.heading}`,
+    `Sub Heading: ${article.subHeading}`,
+    "Description:",
+    article.description,
+    `Image Source: ${article.imageSource.credit} — ${mediaPart}`,
+  ].join("\n\n");
 }
 
 export default function RevampStudio({
   article,
   preview,
+  revamps = [],
   stage,
   phase,
   error,
   activeTarget,
   featuredStory,
+  onSelectArticle,
   onRevamp,
   onRetry,
   onCancel,
   onDismissError,
   onClose,
 }: Props) {
-  const [copied, setCopied] = useState<"headline" | "article" | null>(null);
+  const [copied, setCopied] = useState<"formatted" | "heading" | null>(null);
   const [copyFailed, setCopyFailed] = useState(false);
   const revamping = phase === "revamping";
+  const shown = article ?? preview;
 
-  const copy = async (kind: "headline" | "article") => {
-    if (!article) return;
-    const value =
-      kind === "headline"
-        ? article.headline
-        : article.blocks
-            .map((block) => {
-              if (block.type === "heading") return `\n\n${block.text}\n`;
-              if (block.type === "paragraph") return `\n${block.text}\n`;
-              return "";
-            })
-            .join("")
-            .trim();
+  const copy = async (kind: "formatted" | "heading") => {
+    if (!shown) return;
+    const value = kind === "heading" ? shown.heading : formatFormattedCopy(shown);
     try {
       await copyText(value);
       setCopied(kind);
@@ -201,50 +115,81 @@ export default function RevampStudio({
     }
   };
 
-  const exportMarkdown = () => {
-    if (!article) return;
-    const body = article.blocks
-      .map((block) => {
-        if (block.type === "heading") return `\n\n## ${block.text}\n`;
-        if (block.type === "paragraph") return `\n${block.text}\n`;
-        const image = article.images.find((item) => item.id === block.imageId);
-        return image ? `\n![${image.alt || "Editorial visual"}](${image.url})\n` : "";
-      })
-      .join("")
-      .trim();
-    const markdown = `# ${article.headline}\n\n${article.dek}\n\n${body}\n\n---\n\nSource: [${article.sourceName}](${article.sourceUrl})\n`;
-    downloadText(`${fileBase(article, "article")}.md`, markdown, "text/markdown");
+  const exportPlainText = () => {
+    if (!shown) return;
+    downloadText(`${fileBase(shown)}.txt`, formatFormattedCopy(shown), "text/plain;charset=utf-8");
   };
 
-  const header = (
-    <header className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[rgba(12,14,20,0.78)] px-4 py-3 backdrop-blur-xl">
-      <div className="min-w-0">
-        <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-dim">Media studio</p>
-        <p className="truncate text-[12px] font-medium text-chalk">
-          {article ? "Revamped story" : revamping ? "Revamping story" : "Ready to revamp"}
-        </p>
-      </div>
-      <div className="flex shrink-0 items-center gap-2">
-        {article ? (
-          <span className="hidden rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-semibold text-emerald-300 sm:inline">
-            {article.basis === "full-article" ? "Full article" : "Verified summary"}
-          </span>
-        ) : null}
-        {onClose ? (
-          <button type="button" onClick={onClose} aria-label="Close media studio" className="text-fog hover:text-chalk">
-            ✕
-          </button>
-        ) : null}
-      </div>
-    </header>
-  );
+  const exportMarkdown = () => {
+    if (!shown) return;
+    const md = [
+      `# ${shown.heading}`,
+      `> ${shown.subHeading}`,
+      `**By Columnist:** ${shown.columnistName} — *${shown.columnistBeat}*`,
+      "",
+      shown.description,
+      "",
+      "---",
+      `**Image Source:** ${shown.imageSource.credit}${shown.imageSource.url ? ` · ${shown.imageSource.url}` : ""}`,
+      `**Original Article:** [${shown.sourceName}](${shown.sourceUrl})`,
+    ].join("\n\n");
+    downloadText(`${fileBase(shown)}.md`, md, "text/markdown");
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[rgba(9,10,15,0.62)]">
-      {header}
+      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[rgba(12,14,20,0.78)] px-4 py-3 backdrop-blur-xl">
+        <div className="min-w-0">
+          <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-dim">Columnist Revamp Desk</p>
+          <p className="truncate text-[12px] font-medium text-chalk">
+            {shown ? "Revamp" : revamping ? "Revamping article…" : "Ready to revamp"}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {shown ? (
+            <>
+              <span className="hidden rounded-full border border-white/15 bg-white/[0.04] px-2 py-0.5 text-[9px] font-medium text-fog sm:inline">
+                {shown.wordCount} words
+              </span>
+              <span className="hidden rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-semibold text-emerald-300 sm:inline">
+                {shown.language === "es" ? "ES · Spanish" : "EN · US Print"}
+              </span>
+            </>
+          ) : null}
+          {onClose ? (
+            <button type="button" onClick={onClose} aria-label="Close revamp desk" className="text-fog hover:text-chalk">
+              ✕
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {revamps.length > 1 && onSelectArticle ? (
+        <div className="studio-rail flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.06] bg-black/25 px-4 py-2">
+          {revamps.map((item) => {
+            const active = shown?.id === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onSelectArticle(item)}
+                className={`shrink-0 rounded-full border px-2.5 py-1 text-[10px] font-medium transition ${
+                  active
+                    ? "border-lime/50 bg-lime/15 text-lime"
+                    : "border-white/[0.08] bg-white/[0.03] text-fog hover:text-chalk"
+                }`}
+                title={`${item.columnistName}: ${item.heading}`}
+              >
+                {item.columnistName.split(",")[0]} · {item.heading.slice(0, 24)}
+                {item.heading.length > 24 ? "…" : ""}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {error && !article ? (
+        {error && !shown ? (
           <div className="mx-4 mt-4 rounded-xl border border-red-400/25 bg-red-500/[0.06] px-3 py-2.5">
             <div className="flex items-start justify-between gap-2">
               <p className="text-[11px] leading-relaxed text-red-200">{error}</p>
@@ -270,7 +215,7 @@ export default function RevampStudio({
                     }
                     className="btn px-2.5 py-1 text-[10px]"
                   >
-                    Revamp featured story
+                    Revamp #1 story
                   </button>
                 ) : null}
               </div>
@@ -278,146 +223,96 @@ export default function RevampStudio({
           </div>
         ) : null}
 
-        {article ? (
-          <article className="mx-auto w-full max-w-4xl px-6 pb-10 pt-6 sm:px-8">
-            {article.cover ? (
-              <figure className="group relative overflow-hidden rounded-2xl border border-white/[0.08] bg-canvas shadow-[0_24px_60px_rgba(0,0,0,0.45)]">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={article.cover.url}
-                  alt={article.cover.alt || `Generated cover for ${article.headline}`}
-                  className="aspect-video w-full object-cover transition-transform duration-700 group-hover:scale-[1.02]"
-                />
-                <div className="absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-4 pb-3 pt-10">
-                  <span className="mono-code text-[9px] uppercase tracking-[0.16em] text-white/70">
-                    AI Editorial Re-Visualisation
-                  </span>
-                  <div className="rounded-xl bg-black/50 backdrop-blur">
-                    <DownloadButton url={article.cover.url} name={fileBase(article, "cover")} label="Download Cover" />
-                  </div>
-                </div>
-              </figure>
-            ) : null}
-
-            <h1 className="font-editorial mt-6 text-balance text-[28px] leading-[1.12] text-chalk sm:text-[38px]">
-              {article.headline}
-            </h1>
-            {article.dek ? (
-              <p className="font-editorial mt-3 text-[15px] leading-relaxed text-fog sm:text-[17px]">{article.dek}</p>
-            ) : null}
-
-            <div className="mono-code mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-dim">
-              <span className="text-fog">{article.byline || `Adapted from ${article.sourceName} reporting`}</span>
-              <span>· {Math.max(1, Math.ceil(article.wordCount / 220))} min read</span>
-              <span>· {article.images.length} generated visual{article.images.length === 1 ? "" : "s"}</span>
-              {formatDate(article.createdAt) ? <span>· {formatDate(article.createdAt)}</span> : null}
+        {shown ? (
+          <article className="mx-auto w-full max-w-3xl space-y-5 px-6 pb-10 pt-6">
+            <div className="rounded-2xl border border-lime/25 bg-lime/[0.04] p-4">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-lime">Revamp</p>
+              <p className="mt-1 text-[12px] font-semibold text-chalk">
+                By Columnist: <span className="text-lime">{shown.columnistName}</span>
+              </p>
+              <p className="text-[11px] text-fog">{shown.columnistBeat}</p>
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <button type="button" onClick={() => void copy("headline")} className="btn px-3 py-1.5 text-[10px]">
-                {copied === "headline" ? "Headline copied ✓" : "Copy headline"}
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-dim">Heading</p>
+              <h1 className="font-editorial mt-1 text-balance text-[26px] leading-[1.15] text-chalk sm:text-[32px]">
+                {shown.heading}
+              </h1>
+            </div>
+
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-dim">Sub Heading</p>
+              <p className="font-editorial mt-1 text-[15px] leading-relaxed text-fog">{shown.subHeading}</p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => void copy("formatted")} className="btn btn-primary px-3 py-1.5 text-[10px]">
+                {copied === "formatted" ? "Copied Revamp ✓" : "Copy Full Revamp"}
               </button>
-              <button type="button" onClick={() => void copy("article")} className="btn btn-primary px-3 py-1.5 text-[10px]">
-                {copied === "article" ? "Article copied ✓" : "Copy Full Article"}
+              <button type="button" onClick={() => void copy("heading")} className="btn px-3 py-1.5 text-[10px]">
+                {copied === "heading" ? "Heading copied ✓" : "Copy Heading"}
               </button>
-              <a
-                href={article.sourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn px-2.5 py-1 text-[10px]"
-              >
-                Original: {article.sourceName} ↗
-              </a>
+              <button type="button" onClick={exportPlainText} className="btn px-3 py-1.5 text-[10px]">
+                Export .txt
+              </button>
               <button type="button" onClick={exportMarkdown} className="btn px-3 py-1.5 text-[10px]">
                 Export Markdown
               </button>
-              {copyFailed ? <span className="text-[10px] text-amber-300">Copy failed — select the text manually.</span> : null}
+              <a
+                href={shown.sourceUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn px-2.5 py-1.5 text-[10px]"
+              >
+                Original: {shown.sourceName} ↗
+              </a>
+              {copyFailed ? <span className="text-[10px] text-amber-300">Copy failed — select text manually.</span> : null}
             </div>
 
-            {article.basis === "summary" ? (
-              <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2.5 text-[11px] leading-relaxed text-amber-200">
-                The publisher did not expose its full article text. This rewrite is based on the verified
-                cross-outlet summary and the original headline — never on invented reporting.
+            <div className="border-t border-line pt-4">
+              <p className="mb-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-dim">Description</p>
+              <div className="space-y-4">
+                {shown.paragraphs.map((para, idx) => (
+                  <p key={idx} className="text-[13.5px] leading-[1.85] text-fog">
+                    {para}
+                  </p>
+                ))}
               </div>
-            ) : null}
-
-            {article.imageErrors.length ? (
-              <details className="mt-3 rounded-xl border border-line bg-panel-2/50 px-3 py-2">
-                <summary className="cursor-pointer text-[10px] font-medium text-amber-200 marker:hidden">
-                  {article.imageErrors.length} visual note{article.imageErrors.length === 1 ? "" : "s"}
-                </summary>
-                <ul className="mt-2 space-y-1 text-[10px] leading-relaxed text-dim">
-                  {article.imageErrors.map((note, index) => (
-                    <li key={index}>· {note}</li>
-                  ))}
-                </ul>
-              </details>
-            ) : null}
-
-            <div className="mt-6 space-y-4 border-t border-line pt-5">
-              {article.blocks.map((block: RevampBlock, index: number) => {
-                if (block.type === "heading") {
-                  return (
-                    <h2 key={index} className="font-editorial pt-3 text-[20px] leading-tight text-chalk">
-                      {block.text}
-                    </h2>
-                  );
-                }
-                if (block.type === "paragraph") {
-                  return (
-                    <p key={index} className="text-[13.5px] leading-[1.85] text-fog">
-                      {block.text}
-                    </p>
-                  );
-                }
-                const image = article.images.find((item) => item.id === block.imageId);
-                if (!image) return null;
-                return (
-                  <figure key={index} className="glass-panel overflow-hidden">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={image.url}
-                      alt={image.alt || "Generated inline editorial visual"}
-                      loading="lazy"
-                      className="aspect-video w-full object-cover"
-                    />
-                    <figcaption className="flex flex-wrap items-start justify-between gap-2 border-t border-line bg-panel-2/60 px-3 py-2">
-                      <span className="min-w-0 flex-1 text-[10px] leading-relaxed text-dim">
-                        {block.caption || image.caption || image.alt || "Generated editorial visual"}
-                      </span>
-                      <DownloadButton
-                        url={image.url}
-                        name={fileBase(article, `visual-${image.index + 1}`)}
-                        label="↓"
-                      />
-                    </figcaption>
-                  </figure>
-                );
-              })}
             </div>
 
-            <details className="glass-panel mt-8 px-4 py-3">
-              <summary className="cursor-pointer text-[11px] font-semibold text-chalk marker:hidden">
-                Original Verified Sources
-              </summary>
-              <p className="mt-3 text-[10.5px] leading-relaxed text-dim">
-                Original reporting:{" "}
+            <div className="glass-panel rounded-xl p-4">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-dim">Image Source</p>
+              <p className="mt-1.5 text-[12px] font-medium text-chalk">
+                Credit: {shown.imageSource.credit}
+              </p>
+              {shown.imageSource.caption ? (
+                <p className="mt-1 text-[11px] text-fog">{shown.imageSource.caption}</p>
+              ) : null}
+              <div className="mt-2 flex flex-wrap gap-3 text-[11px]">
+                {shown.imageSource.url ? (
+                  <a
+                    href={shown.imageSource.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-lime underline-offset-2 hover:underline"
+                  >
+                    Original Image URL ↗
+                  </a>
+                ) : (
+                  <span className="text-dim">No image URL exposed by publisher</span>
+                )}
                 <a
-                  href={article.sourceUrl}
+                  href={shown.imageSource.pageUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="font-medium text-fog underline-offset-2 hover:text-lime hover:underline"
+                  className="text-fog underline-offset-2 hover:text-chalk hover:underline"
                 >
-                  {article.sourceName} ↗
+                  Original Article Page ↗
                 </a>
-                . This is an editorial adaptation, not independent reporting. Cross-outlet corroboration is an
-                editorial signal, not a legal fact-check.
-              </p>
-            </details>
-
-            <VisionDetails images={article.images} />
+              </div>
+            </div>
           </article>
-        ) : revamping || preview ? (
+        ) : revamping ? (
           <div className="mx-auto w-full max-w-3xl px-4 pb-8 pt-5 sm:px-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-[11px] font-medium text-lime" aria-live="polite">
@@ -429,24 +324,7 @@ export default function RevampStudio({
             </div>
             <StageRail stage={stage} />
             {stage?.detail ? <p className="mt-2 text-[10px] leading-relaxed text-dim">{stage.detail}</p> : null}
-
-            <div className="mt-4 overflow-hidden rounded-xl border border-line bg-canvas">
-              <div className="relative flex aspect-video w-full items-center justify-center bg-[radial-gradient(ellipse_at_center,rgba(216,255,79,0.09),transparent_65%)]">
-                <div className="text-center">
-                  <span className="mx-auto block h-2 w-2 animate-pulse rounded-full bg-lime" />
-                  <p className="mt-3 text-[11px] text-fog">
-                    {stage?.stage === "render"
-                      ? "Rendering across the 15-account image pool…"
-                      : "Generating the revamped cover and inline visuals…"}
-                  </p>
-                  <p className="mt-1 text-[9px] text-dim">No placeholder image will ever be shown.</p>
-                </div>
-              </div>
-            </div>
-
-            {preview ? (
-              <PreviewBody preview={preview} />
-            ) : activeTarget ? (
+            {activeTarget ? (
               <p className="mt-5 border-t border-line pt-4 text-[12px] leading-relaxed text-fog">
                 {activeTarget.headline}
               </p>
@@ -457,26 +335,21 @@ export default function RevampStudio({
             <div className="grid h-14 w-14 place-items-center rounded-2xl border border-line bg-panel-2/70 text-[16px] font-semibold text-lime">
               NR
             </div>
-            <h2 className="mt-4 text-[17px] font-semibold tracking-tight text-chalk">Revamp a verified story</h2>
+            <h2 className="mt-4 text-[17px] font-semibold tracking-tight text-chalk">Columnist Revamp Desk</h2>
             <p className="mt-2 text-[12px] leading-relaxed text-fog">
-              Choose any verified card on the left. The studio pulls the original article, rewrites it, reads the
-              visual grammar of its photography and generates a fresh cover plus inline visuals — all downloadable.
+              Select any story on the left. The studio scrapes the original article and delivers a text-only revamp with
+              By Columnist, Heading, Sub Heading, Description, and Image Source (no AI image generation).
             </p>
-
             {featuredStory ? (
               <div className="mt-6 w-full rounded-xl border border-line bg-panel-2/50 p-3 text-left">
-                <p className="text-[9px] font-semibold uppercase tracking-[0.16em] text-dim">Featured · #{featuredStory.rank}</p>
+                <p className="text-[9px] font-semibold uppercase tracking-[0.16em] text-dim">Story #{featuredStory.rank}</p>
                 <p className="mt-1 line-clamp-2 text-[12px] font-medium leading-snug text-chalk">{featuredStory.headline}</p>
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() =>
                       onRevamp(
-                        {
-                          storyId: featuredStory.id,
-                          rank: featuredStory.rank,
-                          headline: featuredStory.headline,
-                        },
+                        { storyId: featuredStory.id, rank: featuredStory.rank, headline: featuredStory.headline },
                         featuredStory,
                       )
                     }
@@ -494,12 +367,7 @@ export default function RevampStudio({
                   </a>
                 </div>
               </div>
-            ) : (
-              <p className="mt-5 rounded-lg border border-line bg-panel-2/40 px-3 py-2 text-[10px] leading-relaxed text-dim">
-                Pull a category first, then choose a live story to revamp.
-              </p>
-            )}
-
+            ) : null}
           </div>
         )}
       </div>

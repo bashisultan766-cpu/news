@@ -1,11 +1,12 @@
-"""Full-article extraction with image context.
+"""Full-article extraction with Scrapling, Trafilatura, Crawl4AI & Agent-Reach.
 
-Crawl4AI is used when its browser runtime is available; a hardened httpx +
-BeautifulSoup path is the always-available fallback. Both paths feed the same
-layout extractor, so the response contract never changes.
-
-Cover image, every inline editorial image, alt text, captions and the nearest
-paragraph context are returned for the News Revamp Agent's vision pass.
+Multi-tier free extraction waterfall (strictly SSRF-guarded):
+1. Unwrap obfuscated Google News URLs (`googlenewsdecoder`) to real publisher URLs.
+2. TLS-impersonated HTTP fetch via Scrapling (`AsyncFetcher`) or `httpx`.
+3. Headless browser render via `Crawl4AI` or Scrapling `StealthyFetcher` (no CAPTCHA bypass).
+4. `trafilatura` + JSON-LD `NewsArticle` + BeautifulSoup layout extraction.
+5. `agent-reach` (`web read`: Jina / Exa) & direct `r.jina.ai` fallback.
+6. Wayback Machine snapshot & open-access cross-source synthesis.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import ipaddress
 import json
 import re
 import socket
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
@@ -25,37 +26,61 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 from dateutil import parser as date_parser
 
+from agent_reach_bridge import agent_reach_web_read
 from config import USER_AGENT, bing_news_feed, google_news_feed, region_config
 
-try:  # Optional search client used only by the cross-source synthesis stage.
+try:
     from ddgs import DDGS  # type: ignore
-except Exception:  # pragma: no cover - depends on the local install
+except Exception:
     try:
         from duckduckgo_search import DDGS  # type: ignore
     except Exception:
         DDGS = None  # type: ignore[assignment]
 
-try:  # Optional heavy dependency: the fallback path stays fully functional.
+try:
     from crawl4ai import AsyncWebCrawler  # type: ignore
 
     CRAWL4AI_AVAILABLE = True
-except Exception:  # pragma: no cover - depends on the local install
+except Exception:
     AsyncWebCrawler = None  # type: ignore[assignment]
     CRAWL4AI_AVAILABLE = False
+
+try:
+    import trafilatura  # type: ignore
+
+    TRAFILATURA_AVAILABLE = True
+except Exception:
+    trafilatura = None  # type: ignore[assignment]
+    TRAFILATURA_AVAILABLE = False
+
+try:
+    from scrapling.fetchers import AsyncFetcher, StealthyFetcher  # type: ignore
+
+    SCRAPLING_AVAILABLE = True
+except Exception:
+    AsyncFetcher = None  # type: ignore[assignment]
+    StealthyFetcher = None  # type: ignore[assignment]
+    SCRAPLING_AVAILABLE = False
+
+try:
+    from googlenewsdecoder import gnews_decoder_async  # type: ignore
+
+    DECODER_AVAILABLE = True
+except Exception:
+    gnews_decoder_async = None  # type: ignore[assignment]
+    DECODER_AVAILABLE = False
 
 
 _HEADERS = {
     "User-Agent": USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9,es;q=0.7,ar;q=0.6",
+    "Accept-Language": "en-US,en;q=0.9,es;q=0.7",
     "Cache-Control": "no-cache",
 }
 
 _MAX_HTML_BYTES = 6_000_000
 _MAX_IMAGES = 12
 _JUNK_TAGS = ("script", "style", "noscript", "iframe", "form", "svg", "canvas", "aside", "footer", "header", "nav")
-# Match whole class tokens only: a substring match on `sidebar` also nukes
-# PBS's `page__body--with-sidebar` wrapper, which holds the entire article.
 _JUNK_CLASSES = re.compile(
     r"(?:^|[\s_-])(cookie|consent|newsletter|subscribe|advert|adsbygoogle|promo|share|social|"
     r"related|recommended|outbrain|taboola|paywall|modal|popup|banner|nav|navigation|menu|"
@@ -71,18 +96,30 @@ _BAD_IMAGE = re.compile(
 _AD_CONTEXT = re.compile(r"(support provided by|sponsored by|advertisement|paid content)", re.I)
 _PAYWALL_MARKERS = re.compile(
     r"(paywall|subscribers? only|subscribe to (?:continue|read)|sign in to (?:continue|read)|"
-    r"this (?:article|story) is for subscribers|you have reached your (?:article|free) limit)",
+    r"this (?:article|story) is for subscribers|you have reached your (?:article|free) limit|"
+    r"performing security verification|just a moment\.\.\.|attention required! \| cloudflare)",
     re.I,
 )
 _MIN_ARTICLE_WORDS = 180
 _OPEN_DOMAINS = {
-    "bbc.co.uk", "bbc.com", "reuters.com", "apnews.com", "aljazeera.com",
-    "france24.com", "nbcnews.com", "theguardian.com", "cnn.com", "npr.org",
+    "bbc.co.uk", "bbc.com", "reuters.com", "apnews.com", "nbcnews.com",
+    "abcnews.go.com", "cnn.com", "npr.org", "nypost.com", "pagesix.com", "people.com",
 }
 _AGGREGATOR_DOMAINS = {"news.google.com", "msn.com", "yahoo.com", "bing.com"}
 _SKIP_PARAGRAPH = re.compile(
     r"^(sign up|subscribe|advertisement|advertising|read more|related|share this|follow us|"
     r"download the app|cookie|all rights reserved|photo:|image:|getty images)",
+    re.I,
+)
+_CREDIT_RE = re.compile(
+    r"(?:photo(?:\s+credit)?|image(?:\s+credit)?|credit|courtesy(?:\s+of)?|via)\s*[:\-]\s*([^|•\n]{2,120})",
+    re.I,
+)
+_KNOWN_WIRE_RE = re.compile(
+    r"\b(Getty Images|AP Photo|Associated Press|Reuters|AFP|Splash News|Backgrid|"
+    r"MEGA|Shutterstock|NBC News|ABC News|CNN|CNN en Español|TMZ|Page Six|New York Post|"
+    r"People|People en Español|Telemundo|Univision|El País|The Hollywood Gossip|HipHopDX|"
+    r"MSN|ESPN|CBS|USA Today|WireImage|FilmMagic)\b",
     re.I,
 )
 
@@ -120,11 +157,47 @@ def _assert_public_url(raw: str) -> str:
     return raw
 
 
+async def decode_google_news_url(url: str) -> str:
+    """Resolve `news.google.com/rss/articles/...` to the actual publisher URL."""
+    if not DECODER_AVAILABLE or gnews_decoder_async is None:
+        return url
+    host = (urlparse(url).hostname or "").lower()
+    if "news.google.com" not in host or "/articles/" not in url:
+        return url
+    try:
+        res = await asyncio.wait_for(gnews_decoder_async(url, timeout=8.0), timeout=10.0)
+        if isinstance(res, dict) and res.get("status") and isinstance(res.get("decoded_url"), str):
+            decoded = res["decoded_url"].strip()
+            if decoded.startswith(("http://", "https://")) and "news.google.com" not in decoded:
+                return decoded
+    except Exception:
+        pass
+    return url
+
+
+async def _fetch_scrapling_http(url: str) -> tuple[str, str]:
+    if not SCRAPLING_AVAILABLE or AsyncFetcher is None:
+        raise RuntimeError("scrapling is not installed")
+    response = await asyncio.wait_for(
+        AsyncFetcher.get(url, impersonate="chrome", stealthy_headers=True, retries=1, timeout=9, follow_redirects=True),
+        timeout=11.0,
+    )
+    final_url = str(getattr(response, "url", None) or url)
+    await asyncio.to_thread(_assert_public_url, final_url)
+    html_text = str(getattr(response, "html_content", None) or "")
+    if not html_text and getattr(response, "body", None):
+        raw = response.body
+        html_text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    if len(html_text) < 400:
+        raise RuntimeError("scrapling HTTP returned empty body")
+    return final_url, html_text[:_MAX_HTML_BYTES]
+
+
 async def _fetch_fallback(url: str) -> tuple[str, str]:
     current = url
     async with httpx.AsyncClient(
         headers=_HEADERS,
-        timeout=httpx.Timeout(22.0, connect=6.0),
+        timeout=httpx.Timeout(10.0, connect=4.0),
         follow_redirects=False,
     ) as client:
         for _ in range(6):
@@ -150,16 +223,40 @@ async def _fetch_crawl4ai(url: str) -> tuple[str, str]:
     if not CRAWL4AI_AVAILABLE or AsyncWebCrawler is None:
         raise RuntimeError("crawl4ai is not installed")
     async with AsyncWebCrawler(verbose=False) as crawler:
-        result = await asyncio.wait_for(crawler.arun(url=url), timeout=38.0)
+        result = await asyncio.wait_for(crawler.arun(url=url), timeout=14.0)
     html_text = getattr(result, "html", None)
     if not html_text or len(html_text) < 500:
         raise RuntimeError("crawl4ai returned no usable HTML")
     final_url = getattr(result, "url", None) or url
+    await asyncio.to_thread(_assert_public_url, str(final_url))
     return str(final_url), str(html_text)[:_MAX_HTML_BYTES]
 
 
+async def _fetch_scrapling_stealth(url: str) -> tuple[str, str]:
+    """Headless browser render via Scrapling StealthyFetcher (no CAPTCHA solving)."""
+    if not SCRAPLING_AVAILABLE or StealthyFetcher is None:
+        raise RuntimeError("scrapling stealth fetcher is not installed")
+    response = await asyncio.wait_for(
+        StealthyFetcher.async_fetch(
+            url,
+            headless=True,
+            network_idle=True,
+            block_ads=True,
+            disable_resources=True,
+            timeout=12_000,
+        ),
+        timeout=14.0,
+    )
+    final_url = str(getattr(response, "url", None) or url)
+    await asyncio.to_thread(_assert_public_url, final_url)
+    html_text = str(getattr(response, "html_content", None) or "")
+    if len(html_text) < 500:
+        raise RuntimeError("scrapling stealth returned empty HTML")
+    return final_url, html_text[:_MAX_HTML_BYTES]
+
+
 # ---------------------------------------------------------------------------
-# HTML layout extraction
+# HTML layout, JSON-LD, Trafilatura & Image Source Credit extraction
 # ---------------------------------------------------------------------------
 
 
@@ -242,6 +339,55 @@ def _caption(tag: Tag) -> str:
     return ""
 
 
+def _extract_image_credit(soup: BeautifulSoup, cover_image: dict[str, Any] | None, site_name: str, url: str) -> str:
+    """Extract photographer, agency, or publisher credit for Image Source."""
+    meta_credit = _meta(soup, "og:image:credit", "image:credit", "twitter:image:alt")
+    caption = str((cover_image or {}).get("caption") or "")
+    alt = str((cover_image or {}).get("alt") or "")
+
+    for text in (meta_credit, caption, alt):
+        if not text:
+            continue
+        match = _CREDIT_RE.search(text)
+        if match:
+            return re.sub(r"\s+", " ", match.group(1)).strip()[:140]
+        wire = _KNOWN_WIRE_RE.search(text)
+        if wire:
+            return wire.group(1)
+
+    for node in soup.select(".credit, .photo-credit, .image-credit, figcaption .credit, [class*='credit']"):
+        if isinstance(node, Tag) and node.attrs is not None:
+            txt = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+            if 3 <= len(txt) <= 120:
+                return txt
+
+    host = (urlparse(url).hostname or "").removeprefix("www.")
+    return site_name or host or "Original Publisher"
+
+
+def _extract_json_ld(soup: BeautifulSoup) -> dict[str, Any]:
+    """Extract structured NewsArticle fields from application/ld+json when present."""
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = script.string or script.get_text() or ""
+        if not raw.strip():
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            item = stack.pop(0)
+            if not isinstance(item, dict):
+                continue
+            if "@graph" in item and isinstance(item["@graph"], list):
+                stack.extend(item["@graph"])
+            item_type = str(item.get("@type") or "").lower()
+            if any(k in item_type for k in ("newsarticle", "article", "reportage", "blogposting")):
+                return item
+    return {}
+
+
 def _paragraph_context(img: Tag, paragraph_elements: list[Tag], paragraph_texts: dict[int, str]) -> tuple[str, int | None]:
     previous = None
     following = None
@@ -252,13 +398,11 @@ def _paragraph_context(img: Tag, paragraph_elements: list[Tag], paragraph_texts:
             before = candidate.sourceline is not None and img.sourceline is not None and candidate.sourceline <= img.sourceline
         except Exception:
             before = False
-        # DOM order is safer than sourceline for malformed publisher HTML.
         if before:
             previous = candidate
         elif following is None:
             following = candidate
     if previous is None or following is None:
-        # Fall back to BeautifulSoup document order.
         previous = img.find_previous("p") or previous
         following = img.find_next("p") or following
     parts = []
@@ -303,8 +447,8 @@ def _choose_container(soup: BeautifulSoup) -> Tag:
     return candidates[0][1] if candidates else soup
 
 
-def _extract_paragraphs(container: Tag) -> tuple[list[dict[str, str]], list[dict[str, Any]], list[Tag], dict[int, str]]:
-    paragraphs: list[dict[str, str]] = []
+def _extract_paragraphs(container: Tag) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Tag], dict[int, str]]:
+    paragraphs: list[dict[str, Any]] = []
     sections: list[dict[str, Any]] = []
     current_section: dict[str, Any] | None = None
     paragraph_elements: list[Tag] = []
@@ -359,7 +503,6 @@ _NON_ARTICLE_REGION = re.compile(
 
 
 def _inside_non_article_region(tag: Tag, container: Tag) -> bool:
-    """True when an image lives in a sidebar, footer, ad or author block."""
     parent = tag.parent
     while isinstance(parent, Tag):
         if parent is container:
@@ -374,12 +517,37 @@ def _inside_non_article_region(tag: Tag, container: Tag) -> bool:
     return False
 
 
+def _trafilatura_extract(html_text: str, url: str) -> dict[str, Any]:
+    if not TRAFILATURA_AVAILABLE or trafilatura is None:
+        return {}
+    try:
+        doc = trafilatura.bare_extraction(
+            html_text,
+            url=url,
+            with_metadata=True,
+            include_images=True,
+            include_comments=False,
+            favor_recall=True,
+        )
+        if doc is None:
+            return {}
+        if hasattr(doc, "as_dict"):
+            data = doc.as_dict()
+            return data if isinstance(data, dict) else {}
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
 def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> dict[str, Any]:
+    soup_raw = BeautifulSoup(html_text, "html.parser")
+    ld = _extract_json_ld(soup_raw)
+    traf = _trafilatura_extract(html_text, url)
+
     soup = BeautifulSoup(html_text, "html.parser")
     for tag in soup.find_all(_JUNK_TAGS):
         tag.decompose()
     for tag in list(soup.find_all(True)):
-        # A parent decomposed above leaves descendant tags with attrs=None.
         if not isinstance(tag, Tag) or tag.attrs is None:
             continue
         classes = " ".join(tag.get("class") or [])
@@ -395,23 +563,28 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
 
     h1 = soup.find("h1")
     title = (
-        _meta(soup, "og:title", "twitter:title")
+        str(traf.get("title") or "")
+        or str(ld.get("headline") or "")
+        or _meta(soup, "og:title", "twitter:title")
         or (h1.get_text(" ", strip=True) if isinstance(h1, Tag) and h1.attrs is not None else "")
         or (soup.title.get_text(" ", strip=True) if isinstance(soup.title, Tag) and soup.title.attrs is not None else "")
     )
     title = re.sub(r"\s+", " ", title).strip()
-    site_name = _meta(soup, "og:site_name", "application-name") or urlparse(url).hostname or ""
-    byline = _meta(soup, "author", "article:author", "parsely-author")
+    site_name = (
+        str(traf.get("sitename") or "")
+        or _meta(soup, "og:site_name", "application-name")
+        or urlparse(url).hostname
+        or ""
+    )
+    byline = str(traf.get("author") or "") or _meta(soup, "author", "article:author", "parsely-author")
     if not byline:
         node = soup.select_one("[rel='author'], .byline, .author")
         if isinstance(node, Tag) and node.attrs is not None:
             byline = node.get_text(" ", strip=True)[:160]
-    published_raw = _meta(
-        soup,
-        "article:published_time",
-        "datePublished",
-        "og:published_time",
-        "date",
+    published_raw = (
+        str(traf.get("date") or "")
+        or str(ld.get("datePublished") or "")
+        or _meta(soup, "article:published_time", "datePublished", "og:published_time", "date")
     )
     published = None
     if published_raw:
@@ -419,21 +592,53 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
             published = date_parser.parse(published_raw).isoformat()
         except (ValueError, OverflowError):
             published = None
-    excerpt = _meta(soup, "og:description", "description", "twitter:description")
+    excerpt = str(traf.get("description") or "") or _meta(soup, "og:description", "description", "twitter:description")
 
     container = _choose_container(soup)
     paragraphs, sections, paragraph_elements, paragraph_texts = _extract_paragraphs(container)
+    bs_text = "\n\n".join(
+        "\n\n".join(
+            ([str(section["heading"])] if section.get("heading") else [])
+            + [str(paragraph) for paragraph in section["paragraphs"]]
+        )
+        for section in sections
+    ).strip()
+    if not bs_text:
+        bs_text = "\n\n".join(item["text"] for item in paragraphs).strip()
+
+    # Compare Trafilatura & JSON-LD articleBody against BeautifulSoup body
+    traf_text = str(traf.get("text") or "").strip()
+    ld_body = str(ld.get("articleBody") or "").strip()
+    best_text = max((bs_text, traf_text, ld_body), key=lambda t: len(re.findall(r"\S+", t)))
+    if best_text != bs_text and len(best_text) > len(bs_text):
+        split_paras = [p.strip() for p in re.split(r"\n{2,}|(?<=\.)\s+(?=[A-ZÁÉÍÓÚÑ])", best_text) if len(p.strip()) >= 40]
+        if split_paras:
+            paragraphs = [{"index": i, "text": p[:4000]} for i, p in enumerate(split_paras[:180])]
+            sections = [{"heading": "", "paragraphs": [p["text"] for p in paragraphs]}]
 
     cover_url = _resolve(
-        _meta(soup, "og:image", "og:image:url", "twitter:image", "twitter:image:src"),
+        _meta(soup, "og:image", "og:image:url", "twitter:image", "twitter:image:src")
+        or (str(traf.get("image") or "") if isinstance(traf.get("image"), str) else ""),
         url,
     )
+    if not cover_url and ld.get("image"):
+        ld_img = ld["image"]
+        if isinstance(ld_img, str):
+            cover_url = _resolve(ld_img, url)
+        elif isinstance(ld_img, dict) and ld_img.get("url"):
+            cover_url = _resolve(str(ld_img["url"]), url)
+        elif isinstance(ld_img, list) and ld_img:
+            first_ld = ld_img[0]
+            if isinstance(first_ld, str):
+                cover_url = _resolve(first_ld, url)
+            elif isinstance(first_ld, dict) and first_ld.get("url"):
+                cover_url = _resolve(str(first_ld["url"]), url)
+
     if not cover_url:
         link = soup.find("link", rel=lambda value: value and "image_src" in value)
         if isinstance(link, Tag):
             cover_url = _resolve(str(link.get("href") or ""), url)
     if not cover_url:
-        # First real article-body image (never a sidebar/ad/author avatar).
         for first_img in container.find_all("img"):
             if not isinstance(first_img, Tag) or first_img.attrs is None:
                 continue
@@ -447,14 +652,9 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
             ):
                 cover_url = candidate_src
                 break
-    # A meta/body cover pointing at a logo/avatar/ad is not a cover.
     if cover_url and _BAD_IMAGE.search(cover_url):
         cover_url = ""
 
-    # Images are extracted ONLY from inside the primary article body container
-    # (`container`): related-articles sidebars, footers, ads and author
-    # avatars are decomposed/filtered out and NEVER leak in from elsewhere on
-    # the page. There is no whole-body fallback.
     image_tags: list[Tag] = [
         tag for tag in container.find_all("img")
         if isinstance(tag, Tag) and tag.attrs is not None
@@ -499,6 +699,16 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
         if len(images) >= max(1, max_images):
             break
 
+    if cover_url and cover_url not in seen_images and max_images > 0:
+        images.insert(0, {
+            "url": cover_url,
+            "alt": _meta(soup, "twitter:image:alt") or title[:200],
+            "caption": "",
+            "context": excerpt[:400],
+            "paragraphIndex": 0,
+            "role": "cover",
+        })
+
     if cover_url:
         for item in images:
             item["role"] = "cover" if item["url"] == cover_url else "inline"
@@ -508,15 +718,7 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
         images[0]["role"] = "cover"
         cover_image = images[0]
 
-    text = "\n\n".join(
-        "\n\n".join(
-            ([str(section["heading"])] if section.get("heading") else [])
-            + [str(paragraph) for paragraph in section["paragraphs"]]
-        )
-        for section in sections
-    ).strip()
-    if not text:
-        text = "\n\n".join(item["text"] for item in paragraphs).strip()
+    image_credit = _extract_image_credit(soup, cover_image, site_name, url)
 
     return {
         "url": url,
@@ -526,11 +728,12 @@ def extract_article(html_text: str, url: str, max_images: int = _MAX_IMAGES) -> 
         "publishedAt": published,
         "excerpt": re.sub(r"\s+", " ", excerpt).strip()[:600],
         "coverImage": cover_image,
+        "imageCredit": image_credit,
         "images": images,
         "sections": sections,
         "paragraphs": paragraphs,
-        "text": text[:60_000],
-        "wordCount": len(re.findall(r"\S+", text)),
+        "text": best_text[:60_000],
+        "wordCount": len(re.findall(r"\S+", best_text)),
         "imageCount": len(images),
     }
 
@@ -545,7 +748,7 @@ def _title_from_url(url: str) -> str:
 
 
 def _reader_html(text: str, original_url: str) -> str:
-    """Turn Jina Reader markdown into the HTML shape our layout extractor expects."""
+    """Turn Jina Reader / Agent-Reach markdown into HTML for layout extraction."""
     title = ""
     pictures: list[str] = []
     paragraphs: list[str] = []
@@ -593,6 +796,8 @@ async def _fetch_jina_reader(url: str) -> tuple[str, str]:
         response = await client.get(reader_url)
     if response.status_code >= 400 or len(response.text.strip()) < 200:
         raise ValueError("Jina Reader could not read that publisher.")
+    if _PAYWALL_MARKERS.search(response.text[:4096]):
+        raise ValueError("Jina Reader hit a verification wall.")
     return url, _reader_html(response.text, url)
 
 
@@ -644,8 +849,8 @@ def _rss_image(entry: Any) -> str:
     return ""
 
 
-def _rss_coverage(title: str) -> list[dict[str, str]]:
-    region = region_config("wt-wt", "en", "global")
+def _rss_coverage(title: str, region_key: str = "us-en") -> list[dict[str, str]]:
+    region = region_config(region_key, "es" if region_key.startswith("es") else "en", "inmate-news")
     feed = google_news_feed(title, region)
     parsed = feedparser.parse(feed)
     rows: list[dict[str, str]] = []
@@ -690,9 +895,8 @@ def _ddgs_coverage(title: str) -> list[dict[str, str]]:
     return rows
 
 
-def _bing_coverage(query: str) -> list[dict[str, str]]:
-    """Bing News RSS carries direct publisher links, unlike Google News RSS."""
-    region = region_config("wt-wt", "en", "global")
+def _bing_coverage(query: str, region_key: str = "us-en") -> list[dict[str, str]]:
+    region = region_config(region_key, "es" if region_key.startswith("es") else "en", "inmate-news")
     parsed = feedparser.parse(bing_news_feed(query, region))
     rows: list[dict[str, str]] = []
     for entry in parsed.entries[:12]:
@@ -714,40 +918,59 @@ def _bing_coverage(query: str) -> list[dict[str, str]]:
 
 
 def _apply_coverage_hints(result: dict[str, Any], hint: dict[str, str]) -> None:
-    """Fill a missing excerpt from coverage. Images stay article-body-only."""
     if not result.get("excerpt") and hint.get("summary"):
         result["excerpt"] = hint["summary"]
+
+
+def _looks_spanish_title(text: str) -> bool:
+    return bool(re.search(r"[áéíóúüñ¿¡]|\b(?:el|la|los|las|de|del|en|para|con|por|su|sus|como)\b", text, re.I))
 
 
 async def _synthesise_open_coverage(
     original_url: str, title_hint: str, max_images: int
 ) -> dict[str, Any] | None:
-    """Stage 4: rewrite a hard-paywalled story from open-access coverage."""
     plain = title_hint.lower().replace("’", "").replace("'", "")
-    words = [word for word in re.split(r"[^a-z0-9]+", plain) if len(word) > 2]
+    words = [word for word in re.split(r"[^a-z0-9áéíóúüñ]+", plain) if len(word) > 2]
     short = " ".join(words[:6]) or title_hint
+    region_key = "es-us" if _looks_spanish_title(title_hint) else "us-en"
+
+    results = await asyncio.gather(
+        asyncio.to_thread(_bing_coverage, short, region_key),
+        asyncio.to_thread(_rss_coverage, f'"{title_hint}"' if len(title_hint) > 12 else title_hint, region_key),
+        asyncio.to_thread(_ddgs_coverage, short),
+        return_exceptions=True,
+    )
     hints: list[dict[str, str]] = []
-    hints.extend(_rss_coverage(f'"{title_hint}"' if len(title_hint) > 12 else title_hint))
-    hints.extend(_bing_coverage(short))
-    hints.extend(_ddgs_coverage(short))
+    for batch in results:
+        if isinstance(batch, list):
+            hints.extend(batch)
 
     seen: set[str] = set()
+    attempted = 0
     for hint in hints:
-        link = hint["url"]
+        if attempted >= 6:
+            break
+        try:
+            link = await asyncio.wait_for(decode_google_news_url(hint["url"]), timeout=4.0)
+        except Exception:
+            continue
         host = (urlparse(link).hostname or "").lower().removeprefix("www.")
         if link in seen or link == original_url or host in _AGGREGATOR_DOMAINS:
             continue
         seen.add(link)
+        attempted += 1
 
         result: dict[str, Any] | None = None
         final_url = link
         try:
-            final_url, html_text = await _fetch_fallback(link)
+            final_url, html_text = await asyncio.wait_for(
+                _fetch_scrapling_http(link) if SCRAPLING_AVAILABLE else _fetch_fallback(link),
+                timeout=6.0,
+            )
             result = extract_article(html_text, final_url, max_images)
         except Exception:
             pass
 
-        # A direct mirror with real article text is always preferred.
         if result and _article_words(result) >= 40:
             _apply_coverage_hints(result, hint)
             result["url"] = final_url
@@ -756,29 +979,40 @@ async def _synthesise_open_coverage(
             result["originalUrl"] = original_url
             return result
 
-        # If the mirror is thin, the verified RSS/DDGS description still gives
-        # us an honest, attributed basis for the rewrite.
-        if len(hint.get("summary") or "") >= 160:
+        if len(hint.get("summary") or "") >= 60:
             summary = hint["summary"]
+            cover_url = hint.get("image") if isinstance(hint.get("image"), str) and str(hint.get("image")).startswith(("http://", "https://")) else ""
+            publisher_credit = hint.get("name") or host or "Original Publisher"
             minimal: dict[str, Any] = {
                 "url": final_url,
                 "title": title_hint[:400],
-                "siteName": hint.get("name") or host or "Open coverage",
+                "siteName": publisher_credit,
                 "byline": "",
                 "publishedAt": None,
                 "excerpt": summary[:600],
-                "coverImage": None,
+                "coverImage": (
+                    {
+                        "url": cover_url,
+                        "alt": title_hint[:200],
+                        "caption": "",
+                        "context": summary[:400],
+                        "paragraphIndex": 0,
+                        "role": "cover",
+                    }
+                    if cover_url
+                    else None
+                ),
+                "imageCredit": publisher_credit,
                 "images": [],
                 "sections": [{"heading": "", "paragraphs": [summary]}],
                 "paragraphs": [{"index": 0, "text": summary}],
                 "text": summary,
                 "wordCount": len(re.findall(r"\S+", summary)),
-                "imageCount": 0,
+                "imageCount": 1 if cover_url else 0,
                 "extraction": "cross-source-summary",
                 "originalUrl": original_url,
             }
-            if hint.get("image"):
-                _apply_coverage_hints(minimal, hint)
+            _apply_coverage_hints(minimal, hint)
             return minimal
     return None
 
@@ -790,26 +1024,20 @@ async def scrape_article(
     title_hint: str | None = None,
 ) -> dict[str, Any]:
     await asyncio.to_thread(_assert_public_url, url)
+    resolved_url = await decode_google_news_url(url)
+    if resolved_url != url:
+        await asyncio.to_thread(_assert_public_url, resolved_url)
+
+    still_google_proxy = "news.google.com" in (urlparse(resolved_url).hostname or "").lower()
+    loop = asyncio.get_running_loop()
+    stage_cutoff = loop.time() + 24.0
     image_limit = max_images if include_images else 0
     best: dict[str, Any] | None = None
-    method = "httpx"
 
-    # Stage 1 — standard Crawl4AI/httpx extraction.
-    html_text = ""
-    final_url = url
-    if CRAWL4AI_AVAILABLE:
-        try:
-            final_url, html_text = await _fetch_crawl4ai(url)
-            method = "crawl4ai"
-        except Exception:
-            html_text = ""
-    if not html_text or len(html_text) < 500:
-        try:
-            final_url, html_text = await _fetch_fallback(url)
-            method = "httpx"
-        except Exception:
-            html_text = ""
-    if html_text:
+    def consider(html_text: str, final_url: str, method: str) -> bool:
+        nonlocal best
+        if not html_text or len(html_text) < 400:
+            return False
         candidate = extract_article(html_text, final_url, image_limit)
         candidate["extraction"] = method
         if _article_words(candidate) > _article_words(best):
@@ -817,40 +1045,76 @@ async def scrape_article(
         blocked = _article_words(candidate) < _MIN_ARTICLE_WORDS or bool(
             _PAYWALL_MARKERS.search(html_text[:200_000]) and _article_words(candidate) < 400
         )
-        if not blocked:
-            best = candidate
+        return not blocked
 
-    if best is None or _article_words(best) < _MIN_ARTICLE_WORDS:
-        # Stage 2 — free Jina Reader proxy.
-        try:
-            reader_url, reader_html_text = await _fetch_jina_reader(url)
-            candidate = extract_article(reader_html_text, reader_url, image_limit)
-            candidate["extraction"] = "jina-reader"
-            if _article_words(candidate) > _article_words(best):
-                best = candidate
-        except Exception:
-            pass
+    done = False
+    if not still_google_proxy:
+        # Stage 1 — Fast TLS-impersonated Scrapling HTTP fetch (beats basic TLS checks)
+        if SCRAPLING_AVAILABLE and loop.time() < stage_cutoff:
+            try:
+                final_url, html_text = await _fetch_scrapling_http(resolved_url)
+                done = consider(html_text, final_url, "scrapling-http")
+            except Exception:
+                pass
 
-    if best is None or _article_words(best) < _MIN_ARTICLE_WORDS:
-        # Stage 3 — the latest usable Wayback Machine snapshot.
-        try:
-            archive_url, archive_html = await _fetch_wayback_snapshot(url)
-            candidate = extract_article(archive_html, archive_url, image_limit)
-            candidate["extraction"] = "wayback"
-            if _article_words(candidate) > _article_words(best):
-                best = candidate
-        except Exception:
-            pass
+        # Stage 2 — Direct httpx fallback
+        if not done and loop.time() < stage_cutoff:
+            try:
+                final_url, html_text = await _fetch_fallback(resolved_url)
+                done = consider(html_text, final_url, "httpx")
+            except Exception:
+                pass
 
+        # Stage 3 — Stealth browser rendering (Scrapling StealthyFetcher, then Crawl4AI)
+        if not done and SCRAPLING_AVAILABLE and loop.time() < stage_cutoff:
+            try:
+                final_url, html_text = await _fetch_scrapling_stealth(resolved_url)
+                done = consider(html_text, final_url, "scrapling-stealth")
+            except Exception:
+                pass
+
+        if not done and CRAWL4AI_AVAILABLE and loop.time() < stage_cutoff:
+            try:
+                final_url, html_text = await _fetch_crawl4ai(resolved_url)
+                done = consider(html_text, final_url, "crawl4ai")
+            except Exception:
+                pass
+
+        # Stage 4 — Agent-Reach web read (Exa + Jina) & direct Jina Reader
+        if not done and loop.time() < stage_cutoff:
+            try:
+                ar_item = await asyncio.wait_for(agent_reach_web_read(resolved_url), timeout=10.0)
+                if ar_item and isinstance(ar_item.get("text"), str) and len(ar_item["text"].strip()) >= 200:
+                    done = consider(_reader_html(ar_item["text"], resolved_url), resolved_url, "agent-reach")
+            except Exception:
+                pass
+
+        if not done and loop.time() < stage_cutoff:
+            try:
+                reader_url, reader_html_text = await asyncio.wait_for(_fetch_jina_reader(resolved_url), timeout=10.0)
+                done = consider(reader_html_text, reader_url, "jina-reader")
+            except Exception:
+                pass
+
+        # Stage 5 — Wayback Machine snapshot
+        if not done and loop.time() < stage_cutoff:
+            try:
+                archive_url, archive_html = await asyncio.wait_for(_fetch_wayback_snapshot(resolved_url), timeout=8.0)
+                done = consider(archive_html, archive_url, "wayback")
+            except Exception:
+                pass
+
+    # Stage 6 — Open-access cross-source synthesis (also fast-path when Google wrapper didn't decode)
     if best is None or _article_words(best) < _MIN_ARTICLE_WORDS:
-        # Stage 4 — open-access cross-source synthesis, using the RSS summary
-        # and thumbnail when the mirror carries less article text.
         extracted_title = str((best or {}).get("title") or "")
         usable_title = (title_hint or "").strip() or extracted_title
-        if len(usable_title) < 12 or usable_title.lower() in (urlparse(url).hostname or "").lower():
-            usable_title = extracted_title if len(extracted_title) >= 12 else _title_from_url(url)
+        if len(usable_title) < 12 or usable_title.lower() in (urlparse(resolved_url).hostname or "").lower():
+            usable_title = extracted_title if len(extracted_title) >= 12 else _title_from_url(resolved_url)
         try:
-            synthesized = await _synthesise_open_coverage(url, usable_title, image_limit)
+            synthesized = await asyncio.wait_for(
+                _synthesise_open_coverage(resolved_url, usable_title, image_limit),
+                timeout=14.0,
+            )
             if synthesized and _article_words(synthesized) >= _article_words(best):
                 best = synthesized
         except Exception:
@@ -860,17 +1124,18 @@ async def scrape_article(
         raise ValueError("The publisher blocked access and no open coverage of that story was found.")
 
     best["crawl4aiAvailable"] = CRAWL4AI_AVAILABLE
+    best["scraplingAvailable"] = SCRAPLING_AVAILABLE
+    best["trafilaturaAvailable"] = TRAFILATURA_AVAILABLE
     if title_hint and len(str(best.get("title") or "")) < 12:
         best["title"] = title_hint.strip()[:400]
     if not include_images:
         best["images"] = []
         best["imageCount"] = 0
-    best["fetchedAt"] = datetime.utcnow().isoformat() + "Z"
+    best["fetchedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     return best
 
 
 def debug_shape(result: dict[str, Any]) -> str:
-    """Small, log-safe summary (never dumps article copy)."""
     return json.dumps(
         {
             "title": bool(result.get("title")),

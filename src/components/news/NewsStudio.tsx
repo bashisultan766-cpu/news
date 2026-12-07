@@ -1,6 +1,6 @@
 "use client";
 
-/** News Revamp Agent workspace: verified research on the left, media studio on the right. */
+/** Newsroom & Columnist Revamp workspace: 4 Newspapers -> 20 Categories -> 10 Stories -> Text Revamp. */
 
 import { cloneElement, useEffect, useRef, useState } from "react";
 import type {
@@ -9,13 +9,22 @@ import type {
   NewsRevampTarget,
   NewsStatusResponse,
   NewsStory,
+  NewspaperId,
   RevampArticle,
 } from "@/lib/news/types";
-import { NEWS_CATEGORIES } from "@/lib/news/types";
+import {
+  NEWSPAPERS,
+  NEWS_CATEGORIES,
+  PRIORITY_CHANNELS,
+  columnistForCategory,
+  newspaperById,
+} from "@/lib/news/types";
 import NewsSessionRail from "./NewsSessionRail";
 import NewsStoryCard from "./NewsStoryCard";
 import RevampStudio from "./RevampStudio";
 import { useNewsStudio } from "./useNewsStudio";
+
+type CriteriaFilter = "all" | "green" | "editorial";
 
 function StatusChip({
   tone,
@@ -54,34 +63,163 @@ function StatusRow({ status }: { status: NewsStatusResponse | null }) {
   }
   const engine = status.engine.online;
   const gemini = status.gemini.configured;
-  const configured = status.images.configured;
-  const healthy = status.images.healthy;
+  const cf = status.cloudflareText.configured;
   return (
     <>
       <StatusChip
         tone={engine ? "ok" : "warn"}
-        label={engine ? "Research service" : "Research unavailable"}
+        label={engine ? "Research engine online" : "Research unavailable"}
         title={status.engine.message ?? "Local FastAPI research engine"}
       />
       <StatusChip
         tone={gemini ? "ok" : "warn"}
-        label={gemini ? "Writing models" : "Models unavailable"}
-        title="Gemini owns every editorial rewrite, reference edit and vision fallback."
+        label={gemini ? `Gemini (${status.gemini.available ?? "?"}/${status.gemini.total ?? 15})` : "Gemini unavailable"}
       />
       <StatusChip
-        tone={configured === 0 ? "warn" : healthy > 0 ? "ok" : "warn"}
-        label={
-          configured === 0
-            ? "Image pool not configured"
-            : `Rendering capacity ${healthy}/${configured}`
-        }
-        title={
-          status.images.exhausted > 0
-            ? `${status.images.exhausted} account(s) marked depleted. Every image still fails over across the pool.`
-            : "Cloudflare Workers AI pool shared with the Branding Studio."
-        }
+        tone={cf ? "ok" : "muted"}
+        label={cf ? "Cloudflare text fallback ready" : "Cloudflare fallback off"}
       />
     </>
+  );
+}
+
+function EditionBadge({ language }: { language: string }) {
+  return (
+    <span
+      className={`mono-code rounded-full border px-2 py-0.5 text-[9px] font-semibold ${
+        language === "es"
+          ? "border-amber-400/40 bg-amber-400/10 text-amber-200"
+          : "border-white/15 bg-white/[0.04] text-fog"
+      }`}
+    >
+      {language === "es" ? "ES · Spanish" : "EN · US"}
+    </span>
+  );
+}
+
+function NewspaperAndCategoryDesk({
+  newspaper,
+  category,
+  busy,
+  onSelectNewspaper,
+  onSelectCategory,
+}: {
+  newspaper: NewspaperId;
+  category: string;
+  busy: boolean;
+  onSelectNewspaper: (id: NewspaperId) => void;
+  onSelectCategory: (id: string) => void;
+}) {
+  const activePaper = newspaperById(newspaper) ?? NEWSPAPERS[0]!;
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-lime">
+              Step 1 · Select Newspaper Edition
+            </p>
+            <h2 className="mt-0.5 text-[16px] font-bold text-chalk">
+              4 U.S. Inmate Newspaper Editions
+            </h2>
+          </div>
+          <EditionBadge language={activePaper.language} />
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2" role="group" aria-label="Newspaper editions">
+          {NEWSPAPERS.map((paper) => {
+            const active = newspaper === paper.id;
+            return (
+              <button
+                key={paper.id}
+                type="button"
+                disabled={busy}
+                aria-pressed={active}
+                data-active={active}
+                onClick={() => onSelectNewspaper(paper.id)}
+                className={`rounded-2xl border p-3.5 text-left transition ${
+                  active
+                    ? "border-lime/55 bg-lime/[0.09] shadow-[0_0_24px_rgba(200,255,61,0.12)]"
+                    : "border-white/[0.08] bg-white/[0.025] hover:border-white/20 hover:bg-white/[0.04]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-[13.5px] font-bold ${active ? "text-lime" : "text-chalk"}`}>
+                    {paper.label}
+                  </span>
+                  <EditionBadge language={paper.language} />
+                </div>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-fog">{paper.description}</p>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-lime">
+              Step 2 · Choose Category inside {activePaper.label}
+            </p>
+            <p className="mt-0.5 text-[11px] text-fog">
+              Click any of the 20 shared sections to load 10 verified stories &amp; editorial picks.
+            </p>
+          </div>
+          <span className="mono-code text-dim">20 categories</span>
+        </div>
+
+        <div
+          className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4"
+          role="group"
+          aria-label={`Categories for ${activePaper.label}`}
+        >
+          {NEWS_CATEGORIES.map((cat) => {
+            const active = category === cat.id;
+            const col = columnistForCategory(cat.id);
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                disabled={busy}
+                data-active={active}
+                onClick={() => onSelectCategory(cat.id)}
+                title={`${cat.label} · Columnist: ${col.name}`}
+                className={`group flex flex-col justify-between rounded-xl border p-2.5 text-left transition ${
+                  active
+                    ? "border-lime/50 bg-lime/[0.11] text-chalk"
+                    : "border-white/[0.08] bg-white/[0.025] text-chalk hover:border-lime/35 hover:bg-white/[0.05]"
+                }`}
+              >
+                <span className={`text-[11.5px] font-semibold leading-snug ${active ? "text-lime" : "text-chalk"}`}>
+                  {cat.label}
+                </span>
+                <span className="mt-1.5 truncate text-[9.5px] text-dim group-hover:text-fog">
+                  {col.name}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+        <p className="text-[9.5px] font-semibold uppercase tracking-[0.14em] text-dim">
+          10 Priority Authentic Channels (+ U.S. Hispanic &amp; Tier-2 Fallbacks)
+        </p>
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {PRIORITY_CHANNELS.map((ch) => (
+            <span
+              key={ch.id}
+              className="mono-code rounded-full border border-white/[0.08] bg-black/25 px-2 py-0.5 text-[9px] text-fog"
+            >
+              {ch.name}
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -98,7 +236,7 @@ function RevampLink({
   if (!target) return null;
   const article =
     chat.revamps.find((item) => item.storyId === target.storyId) ??
-    chat.revamps.find((item) => item.headline === message.content) ??
+    chat.revamps.find((item) => item.heading === message.content) ??
     null;
   if (!article) return null;
   return (
@@ -107,8 +245,7 @@ function RevampLink({
       onClick={() => onOpen(article)}
       className="mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-lime/30 bg-lime/[0.07] px-3 py-1 text-[11px] font-medium text-lime transition hover:border-lime/60 hover:bg-lime/[0.12]"
     >
-      Open “{article.headline.slice(0, 46)}{article.headline.length > 46 ? "…" : ""}” in the studio
-      <span aria-hidden="true">→</span>
+      Open “{article.heading.slice(0, 46)}{article.heading.length > 46 ? "…" : ""}” →
     </button>
   );
 }
@@ -130,6 +267,7 @@ function MessageRow({
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.content);
+  const [filter, setFilter] = useState<CriteriaFilter>("all");
   const isUser = message.role === "user";
 
   if (isUser && editing) {
@@ -204,20 +342,81 @@ function MessageRow({
     );
   }
 
+  const stories = message.stories ?? [];
+  const greenCount = stories.filter((story) => story.criteria?.allPassed === true).length;
+  const editorialCount = stories.length - greenCount;
+  const priorityCount = stories.filter((story) => story.priorityChannel === true).length;
+  const visibleStories =
+    filter === "green"
+      ? stories.filter((story) => story.criteria?.allPassed === true)
+      : filter === "editorial"
+        ? stories.filter((story) => story.criteria?.allPassed !== true)
+        : stories;
+
   const isError = message.kind === "error";
   return (
     <div className="flex justify-start">
-      <div className={`max-w-[94%] rounded-2xl ${isError ? "border border-red-400/20 bg-red-500/[0.05] px-3 py-2.5" : "border border-white/[0.06] bg-white/[0.02] px-3 py-3 backdrop-blur"}`}>
+      <div className={`w-full max-w-[96%] rounded-2xl ${isError ? "border border-red-400/20 bg-red-500/[0.05] px-3 py-2.5" : "border border-white/[0.06] bg-white/[0.02] px-3.5 py-3 backdrop-blur"}`}>
         <p className={`text-[12.5px] leading-relaxed ${isError ? "text-red-200" : "text-fog"}`}>
           {message.content}
         </p>
 
-        {message.stories?.length ? (
-          <div className="mt-3 space-y-2.5">
-            {message.stories.map((story) => (
-              <NewsStoryCard key={story.id} story={story} busy={busy} onRevamp={onRevamp} />
-            ))}
-          </div>
+        {stories.length > 0 ? (
+          <>
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 border-b border-white/[0.06] pb-2.5" role="group" aria-label="Filter stories by criteria">
+              <button
+                type="button"
+                onClick={() => setFilter("all")}
+                data-active={filter === "all"}
+                className={`rounded-full border px-2.5 py-1 text-[10px] font-semibold transition ${
+                  filter === "all"
+                    ? "border-lime/60 bg-lime text-[#090a0f]"
+                    : "border-white/[0.09] bg-white/[0.03] text-fog hover:text-chalk"
+                }`}
+              >
+                All ({stories.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilter("green")}
+                data-active={filter === "green"}
+                className={`rounded-full border px-2.5 py-1 text-[10px] font-semibold transition ${
+                  filter === "green"
+                    ? "border-emerald-400/70 bg-emerald-400 text-[#07150f]"
+                    : "border-emerald-400/30 bg-emerald-400/[0.08] text-emerald-300 hover:bg-emerald-400/15"
+                }`}
+              >
+                ✓ Green Verified 8/8 ({greenCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilter("editorial")}
+                data-active={filter === "editorial"}
+                className={`rounded-full border px-2.5 py-1 text-[10px] font-semibold transition ${
+                  filter === "editorial"
+                    ? "border-amber-300/70 bg-amber-300 text-[#1a1304]"
+                    : "border-amber-400/30 bg-amber-400/[0.08] text-amber-200 hover:bg-amber-400/15"
+                }`}
+              >
+                ★ Editorial Pick ({editorialCount})
+              </button>
+              <span className="mono-code ml-auto text-[9.5px] text-lime">
+                Priority Channels: {priorityCount}/{stories.length}
+              </span>
+            </div>
+
+            {visibleStories.length > 0 ? (
+              <div className="mt-3 space-y-2.5">
+                {visibleStories.map((story) => (
+                  <NewsStoryCard key={story.id} story={story} busy={busy} onRevamp={onRevamp} />
+                ))}
+              </div>
+            ) : (
+              <p className="mt-3 rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2 text-[11px] text-dim">
+                No stories match this filter — switch back to All ({stories.length}).
+              </p>
+            )}
+          </>
         ) : null}
 
         {message.kind === "revamp" ? (
@@ -258,9 +457,9 @@ function Composer({
   return (
     <div className="shrink-0 px-3 pb-4 sm:px-6">
       <div className="mx-auto w-full max-w-3xl">
-        <div className="flex items-end gap-2 rounded-2xl border border-white/[0.1] bg-[rgba(18,20,28,0.82)] p-2 shadow-[0_20px_50px_rgba(0,0,0,0.4)] backdrop-blur-xl transition focus-within:border-lime/40 focus-within:shadow-[0_0_32px_rgba(200,255,61,0.1)]">
+        <div className="flex items-end gap-2 rounded-2xl border border-white/[0.1] bg-[rgba(18,20,28,0.82)] p-2 shadow-[0_20px_50px_rgba(0,0,0,0.4)] backdrop-blur-xl transition focus-within:border-lime/40">
           <label htmlFor="news-composer" className="sr-only">
-            Message the News Revamp Agent
+            Message the Newsroom Agent
           </label>
           <textarea
             id="news-composer"
@@ -283,71 +482,13 @@ function Composer({
             onClick={submit}
             disabled={!draft.trim() || busy}
             aria-label="Send news request"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-lime text-[#090a0f] shadow-[0_6px_20px_rgba(200,255,61,0.2)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-30"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-lime text-[#090a0f] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-30"
           >
             <span aria-hidden="true" className={`text-[15px] leading-none ${busy ? "animate-pulse" : ""}`}>
               ↑
             </span>
           </button>
         </div>
-        <p className="mt-2 text-center text-[10px] text-dim/70">
-          Ask anything. Request 1–25 verified stories on any topic, question the stories on screen, or say “revamp #2”.
-        </p>
-      </div>
-    </div>
-  );
-}
-
-const CATEGORY_ICONS: Record<string, string> = {
-  global: "◎",
-  "white-americans": "▤",
-  arab: "◈",
-  "african-black": "◆",
-  "spanish-latino": "✦",
-  "urban-culture": "▣",
-  "us-sports": "◉",
-};
-
-const QUICK_PROMPTS = [
-  "Hi — what can you do?",
-  "Give me 12 latest sports news.",
-  "Show me 15 Arab & Middle East stories.",
-  "Are these news fresh? Compare #1 and #2.",
-];
-
-function EmptyThread({ onPrompt }: { onPrompt: (prompt: string) => void }) {
-  return (
-    <div className="mx-auto flex w-full max-w-xl flex-col items-center px-4 py-10 text-center">
-      <div className="grid h-12 w-12 place-items-center rounded-2xl border border-line bg-panel-2/70 text-[14px] font-semibold text-lime">
-        NR
-      </div>
-      <h2 className="mt-4 text-balance text-[22px] font-semibold tracking-tight text-chalk">
-        What's happening in the world?
-      </h2>
-      <p className="mt-2 max-w-md text-[12px] leading-relaxed text-fog">
-        Pick a desk above or ask for any topic. Live stories from across the web, newest first.
-      </p>
-
-      <div className="mt-6 grid w-full gap-2 sm:grid-cols-2">
-        {QUICK_PROMPTS.map((prompt) => (
-          <button
-            key={prompt}
-            type="button"
-            onClick={() => onPrompt(prompt)}
-            className="rounded-2xl border border-white/[0.08] bg-white/[0.025] px-3.5 py-3 text-left text-[11.5px] leading-relaxed text-fog transition-all hover:-translate-y-0.5 hover:border-lime/30 hover:bg-lime/[0.05] hover:text-chalk"
-          >
-            {prompt}
-          </button>
-        ))}
-      </div>
-
-      <div className="mt-6 w-full rounded-xl border border-line bg-panel-2/40 px-4 py-3 text-left">
-        <p className="text-[9px] font-semibold uppercase tracking-[0.16em] text-dim">What you get</p>
-        <ul className="mt-2 space-y-1.5 text-[11px] leading-relaxed text-fog">
-          <li>· Top 5 verified stories with the outlets that carry each one.</li>
-          <li>· Full article extraction, cover and inline image context.</li>
-          <li>· Gemini editorial rewrite plus reference-guided cover and inline visuals, all downloadable.</li>
-        </ul>
       </div>
     </div>
   );
@@ -360,8 +501,10 @@ export default function NewsStudio() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [railOpen, setRailOpen] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [deskExpanded, setDeskExpanded] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const chat = studio.chat;
+  const hasMessages = Boolean(chat && chat.messages.length > 0);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -375,7 +518,13 @@ export default function NewsStudio() {
     const message = value.trim();
     if (!message) return;
     setDraft("");
+    setDeskExpanded(false);
     void studio.sendMessage(message);
+  };
+
+  const pickCategory = (id: string) => {
+    setDeskExpanded(false);
+    studio.researchCategory(id);
   };
 
   const revamp = (target: NewsRevampTarget, story: NewsStory) => {
@@ -397,16 +546,22 @@ export default function NewsStudio() {
   }
 
   const revamping = studio.phase === "revamping";
+  const activePaper = newspaperById(studio.newspaper) ?? NEWSPAPERS[0]!;
+  const activeCatLabel =
+    NEWS_CATEGORIES.find((item) => item.id === studio.category)?.label ??
+    (studio.category === "custom" ? "Custom Topic" : "Inmate News");
 
   const studioPane = (
     <RevampStudio
       article={studio.article}
       preview={studio.preview}
+      revamps={chat?.revamps ?? []}
       stage={studio.stage}
       phase={studio.phase}
       error={studio.error}
       activeTarget={studio.activeTarget}
       featuredStory={studio.featuredStory}
+      onSelectArticle={openArticle}
       onRevamp={revamp}
       onRetry={studio.retryRevamp}
       onCancel={studio.cancelRevamp}
@@ -420,8 +575,8 @@ export default function NewsStudio() {
       summaries={studio.chats}
       activeId={chat?.id ?? null}
       busy={studio.busy}
-      onNew={() => { studio.newSession(); setRailOpen(false); }}
-      onOpen={(id) => { void studio.openChat(id); setRailOpen(false); }}
+      onNew={() => { studio.newSession(); setDeskExpanded(true); setRailOpen(false); }}
+      onOpen={(id) => { setDeskExpanded(false); void studio.openChat(id); setRailOpen(false); }}
       onRename={(id, title) => void studio.renameChat(id, title)}
       onDelete={(id) => void studio.deleteChat(id)}
       onClose={() => setRailOpen(false)}
@@ -454,6 +609,9 @@ export default function NewsStudio() {
               </span>
               <div className="min-w-0">
                 <h1 className="truncate text-[13px] font-bold tracking-tight text-chalk">Newsroom &amp; Revamp</h1>
+                <p className="truncate text-[10px] text-dim">
+                  {activePaper.label} · {activeCatLabel}
+                </p>
               </div>
             </div>
 
@@ -480,45 +638,63 @@ export default function NewsStudio() {
                 onClick={() => setStudioOpen(true)}
                 className="rounded-lg border border-lime/40 bg-lime/10 px-2.5 py-1 text-[10px] font-medium text-lime xl:hidden"
               >
-                Studio
+                Revamp Desk
               </button>
             </div>
           </div>
         </header>
 
-        <div className="grid min-h-0 flex-1 xl:grid-cols-[minmax(0,1fr)_minmax(430px,40%)]">
+        <div className="grid min-h-0 flex-1 xl:grid-cols-[minmax(0,1fr)_minmax(430px,42%)]">
           <section className="flex min-h-0 flex-col">
-            <div className="shrink-0 border-b border-white/[0.08] bg-[rgba(9,10,15,0.55)] px-3 py-2 sm:px-6">
-              <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
-                <div className="studio-rail flex min-w-0 flex-1 gap-1.5 overflow-x-auto pb-1" role="group" aria-label="News desks">
-                  {NEWS_CATEGORIES.map((category) => (
-                    <button
-                      key={category.id}
-                      type="button"
-                      className="chip flex shrink-0 items-center gap-1.5 whitespace-nowrap"
-                      data-active={studio.category === category.id}
-                      disabled={studio.busy}
-                      onClick={() => studio.researchCategory(category.id)}
-                      title={category.label}
-                    >
-                      <span aria-hidden="true" className="text-[11px] text-lime/80">{CATEGORY_ICONS[category.id] ?? "•"}</span>
-                      {category.shortLabel}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onClick={studio.newSession}
-                  className="hidden shrink-0 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[9px] font-medium text-fog transition hover:border-lime/30 hover:text-chalk sm:inline"
-                >
-                  + New
-                </button>
+            <div className="shrink-0 border-b border-white/[0.08] bg-[rgba(9,10,15,0.68)] px-3 py-2.5 sm:px-6">
+              <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-1.5" role="group" aria-label="Newspapers">
+                {NEWSPAPERS.map((paper) => (
+                  <button
+                    key={paper.id}
+                    type="button"
+                    disabled={studio.busy}
+                    data-active={studio.newspaper === paper.id}
+                    onClick={() => {
+                      studio.selectNewspaper(paper.id);
+                      if (hasMessages) setDeskExpanded(true);
+                    }}
+                    className={`rounded-xl border px-3 py-1.5 text-[11px] font-semibold transition ${
+                      studio.newspaper === paper.id
+                        ? "border-lime/55 bg-lime/15 text-lime"
+                        : "border-white/[0.08] bg-white/[0.03] text-fog hover:border-white/20 hover:text-chalk"
+                    }`}
+                  >
+                    {paper.label}
+                  </button>
+                ))}
+                {hasMessages ? (
+                  <button
+                    type="button"
+                    onClick={() => setDeskExpanded((value) => !value)}
+                    aria-expanded={deskExpanded}
+                    className="ml-auto rounded-xl border border-lime/35 bg-lime/[0.08] px-3 py-1.5 text-[10.5px] font-semibold text-lime transition hover:bg-lime/15"
+                  >
+                    {deskExpanded ? "Hide 20 Categories ▲" : "All 20 Categories ▾"}
+                  </button>
+                ) : null}
               </div>
+
+              {hasMessages && deskExpanded ? (
+                <div className="mx-auto mt-3 max-h-[52vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-white/[0.08] bg-black/40 p-3.5">
+                  <NewspaperAndCategoryDesk
+                    newspaper={studio.newspaper}
+                    category={studio.category}
+                    busy={studio.busy}
+                    onSelectNewspaper={studio.selectNewspaper}
+                    onSelectCategory={pickCategory}
+                  />
+                </div>
+              ) : null}
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto px-3 py-5 sm:px-6">
               <div className="mx-auto w-full max-w-3xl">
-                {chat && chat.messages.length > 0 ? (
+                {hasMessages && chat ? (
                   <div className="space-y-6">
                     {chat.messages.map((message) => (
                       <MessageRow
@@ -533,13 +709,19 @@ export default function NewsStudio() {
                     ))}
                   </div>
                 ) : !studio.pendingMessage ? (
-                  <EmptyThread onPrompt={send} />
+                  <NewspaperAndCategoryDesk
+                    newspaper={studio.newspaper}
+                    category={studio.category}
+                    busy={studio.busy}
+                    onSelectNewspaper={studio.selectNewspaper}
+                    onSelectCategory={pickCategory}
+                  />
                 ) : null}
 
                 {studio.pendingMessage ? (
-                  <div className={chat && chat.messages.length > 0 ? "mt-6 space-y-6" : "space-y-6"}>
+                  <div className={hasMessages ? "mt-6 space-y-4" : "space-y-4"}>
                     <div className="flex justify-end">
-                      <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-white/[0.09] px-4 py-2.5 text-[13px] leading-relaxed text-chalk">
+                      <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-white/[0.09] px-4 py-2.5 text-[13px] text-chalk">
                         {studio.pendingMessage}
                       </div>
                     </div>
@@ -547,46 +729,24 @@ export default function NewsStudio() {
                       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-fog" />
                       <span>
                         {revamping
-                          ? studio.stage?.label ?? "Rebuilding the story and its visuals…"
-                          : "Searching, clustering and verifying across independent outlets…"}
+                          ? studio.stage?.label ?? "Writing columnist revamp…"
+                          : "Searching priority outlets & running 8-point inmate criteria check…"}
                       </span>
                     </div>
-                  </div>
-                ) : null}
-
-                {revamping && !studio.pendingMessage ? (
-                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-lime/25 bg-lime/[0.05] px-3 py-2">
-                    <p className="text-[11px] text-lime" aria-live="polite">
-                      {studio.stage?.label ?? "Revamping story…"}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setStudioOpen(true)}
-                      className="text-[10px] font-medium text-lime underline-offset-2 hover:underline xl:hidden"
-                    >
-                      View studio →
-                    </button>
                   </div>
                 ) : null}
 
                 {studio.error ? (
                   <div className="mt-4 flex items-start justify-between gap-3 rounded-xl border border-red-400/20 bg-red-500/[0.05] px-3 py-2.5">
                     <p className="text-[11px] leading-relaxed text-red-200">{studio.error}</p>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {studio.activeTarget ? (
-                        <button type="button" onClick={studio.retryRevamp} className="text-[10px] text-fog hover:text-chalk">
-                          Retry
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        onClick={studio.dismissError}
-                        aria-label="Dismiss error"
-                        className="text-[10px] text-dim hover:text-chalk"
-                      >
-                        ✕
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={studio.dismissError}
+                      aria-label="Dismiss error"
+                      className="text-[10px] text-dim hover:text-chalk"
+                    >
+                      ✕
+                    </button>
                   </div>
                 ) : null}
 
@@ -601,8 +761,8 @@ export default function NewsStudio() {
               busy={studio.busy}
               hint={
                 revamping
-                  ? "Revamp in progress — the studio will finish before the next request…"
-                  : "Ask anything, request 5–20 news on any topic, or say 'revamp #2'…"
+                  ? "Columnist revamp in progress…"
+                  : `Search any topic in ${activePaper.label}, or say "revamp #1"…`
               }
             />
           </section>
@@ -617,7 +777,7 @@ export default function NewsStudio() {
             type="button"
             className="absolute inset-0 bg-black/70"
             onClick={() => setStudioOpen(false)}
-            aria-label="Close media studio"
+            aria-label="Close revamp desk"
           />
           <div className="absolute inset-y-0 right-0 flex w-full max-w-[560px] flex-col bg-canvas shadow-2xl">
             {studioPane}
@@ -631,13 +791,12 @@ export default function NewsStudio() {
           <div className="glass-panel relative z-10 w-full max-w-md p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h2 className="text-[13px] font-semibold text-chalk">Settings</h2>
-                <p className="mt-0.5 text-[10px] text-dim">Preferences &amp; internal diagnostics</p>
+                <h2 className="text-[13px] font-semibold text-chalk">Newsroom Engine Status</h2>
+                <p className="mt-0.5 text-[10px] text-dim">Research &amp; text-model diagnostics</p>
               </div>
               <button type="button" className="text-dim transition hover:text-chalk" onClick={() => setSettingsOpen(false)} aria-label="Close">✕</button>
             </div>
             <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
-              <p className="label mb-2">Service status</p>
               <div className="flex flex-wrap gap-1.5">
                 <StatusRow status={studio.status} />
               </div>
@@ -648,9 +807,6 @@ export default function NewsStudio() {
                 Retry check
               </button>
             </div>
-            <p className="mt-4 text-[10px] leading-relaxed text-dim">
-              These indicators are for support and diagnostics. The newsroom stays focused on the stories.
-            </p>
           </div>
         </div>
       ) : null}

@@ -1,30 +1,31 @@
 /**
- * Client-safe contracts for the News Revamp Agent.
+ * Client-safe contracts for the Newsroom & Revamp workspace.
  *
- * JSON-only: no Node imports, no provider keys. These types are shared by the
- * Next.js routes, the server orchestrator and the client workspace.
+ * JSON-only: no Node imports, no provider keys. Shared by Next.js routes,
+ * server orchestrators, and the client workspace.
  */
 
-export const NEWS_CATEGORIES = [
-  { id: "global", label: "Global", shortLabel: "Global", region: "wt-wt", language: "en" },
-  { id: "white-americans", label: "White Americans / US Demographics", shortLabel: "White Americans", region: "us-en", language: "en" },
-  { id: "arab", label: "Arab & Middle East", shortLabel: "Arab", region: "xa-ar", language: "en" },
-  { id: "african-black", label: "African & Black Community", shortLabel: "African / Black", region: "za-en", language: "en" },
-  { id: "spanish-latino", label: "Spanish / Hispanic / Latino", shortLabel: "Spanish / Latino", region: "es-es", language: "es" },
-  { id: "urban-culture", label: "Urban Culture", shortLabel: "Urban", region: "us-en", language: "en" },
-  { id: "us-sports", label: "US Sports", shortLabel: "US Sports", region: "us-en", language: "en" },
-] as const;
+export {
+  COLUMNISTS,
+  INMATE_CRITERIA,
+  NEWSPAPERS,
+  NEWS_CATEGORIES,
+  PRIORITY_CHANNELS,
+  categoryById,
+  categoryLabel,
+  columnistForCategory,
+  findColumnistByName,
+  isPriorityChannelDomain,
+  newspaperById,
+  type Columnist,
+  type InmateCriterionId,
+  type NewsCategory,
+  type NewsCategoryId,
+  type Newspaper,
+  type NewspaperId,
+} from "./catalog";
 
-export type NewsCategoryId = (typeof NEWS_CATEGORIES)[number]["id"];
-export type NewsCategory = (typeof NEWS_CATEGORIES)[number];
-
-export function categoryById(id: string): NewsCategory | undefined {
-  return NEWS_CATEGORIES.find((category) => category.id === id);
-}
-
-export function categoryLabel(id: string): string {
-  return categoryById(id)?.label ?? (id === "custom" ? "Custom research" : "Global");
-}
+import type { InmateCriterionId, NewspaperId } from "./catalog";
 
 export type NewsSource = {
   name: string;
@@ -41,21 +42,37 @@ export type NewsVerification = {
   sources: NewsSource[];
 };
 
+export type InmateCriteriaEvaluation = {
+  /** True only when all 8 inmate newspaper criteria pass. */
+  allPassed: boolean;
+  /** Score out of 8 (0..8). */
+  passedCount: number;
+  /** "green" = 100% passes criteria; "editorial" = notable/useful fill for inmates. */
+  tier: "green" | "editorial";
+  checks: Record<InmateCriterionId, boolean>;
+  rationale?: string;
+};
+
 export type NewsStory = {
   id: string;
   rank: number;
   headline: string;
   summary: string;
+  newspaper?: NewspaperId;
   category: string;
   region: string;
   sourceName: string;
   sourceUrl: string;
   imageUrl?: string | null;
+  imageSourceCredit?: string | null;
   publishedAt?: string | null;
   publishedLabel?: string;
   verification: NewsVerification;
+  /** True when the article comes from one of the 10 priority channels. */
+  priorityChannel?: boolean;
+  criteria?: InmateCriteriaEvaluation;
   score?: number;
-  /** True for explicitly badged Tier-1 single-source fills on large requests. */
+  /** True for non-priority / single-source fills when fewer than 10 priority stories existed. */
   fallback?: boolean;
 };
 
@@ -65,10 +82,12 @@ export type NewsSearchStats = {
   offTopicDropped: number;
   mergedDuplicates: number;
   feeds: number;
+  priorityHits?: number;
 };
 
 export type NewsResearchRun = {
   id: string;
+  newspaper?: NewspaperId;
   category: string;
   categoryLabel: string;
   region: string;
@@ -102,115 +121,74 @@ export type NewsChatMessage = {
 export type NewsChatSummary = {
   id: string;
   title: string;
+  newspaper?: NewspaperId;
   messageCount: number;
   storyCount: number;
   updatedAt: string;
 };
 
 /* ------------------------------------------------------------------ */
-/* Revamp contracts                                                    */
+/* Text-only Columnist Revamp contracts (zero image generation)        */
 /* ------------------------------------------------------------------ */
 
-/**
- * Objective, visual-only scene evidence. Every prominent person's exact
- * facial appearance (age, ethnicity, hair, build, facial geometry, expression)
- * is captured, and verified public identity (name + role/team) is preserved
- * when the evidence and article context verify it so accurate likenesses are
- * rendered; nothing is invented and no third-party branding is reproduced.
- * It is the only source of facts for the vision-guided reconstruction mode.
- */
-export type EditorialScene = {
-  /** One dense paragraph describing only what is visibly present. */
-  scene: string;
-  cameraFraming: string;
-  setting: string;
-  lighting: string;
-  subjects: string;
-  action: string;
-  wardrobe: string;
-  weather: string;
-  crowd: string;
-  palette: string[];
-};
-
-/**
- * reference_edit   — the original article image was passed to the image editor
- *                    as the direct visual reference.
- * vision_fallback  — no usable reference existed, or the editor rejected it;
- *                    a vision/text scene description drove a fresh render.
- */
-export type RevampImageMode = "reference_edit" | "vision_fallback";
-
-export type RevampImageRole = "cover" | "inline";
-
-export type RevampImage = {
-  id: string;
-  url: string;
-  role: RevampImageRole;
-  index: number;
-  alt: string;
+export type RevampImageSource = {
+  /** Direct URL of the original article's photo (never AI-generated). */
+  url: string | null;
+  /** Photographer, wire agency, or outlet credit extracted from the original article. */
+  credit: string;
   caption?: string;
-  prompt: string;
-  mode: RevampImageMode;
-  original?: {
-    url: string;
-    alt?: string;
-    context?: string;
-  };
-  scene?: EditorialScene;
+  /** Original article page URL where the image lives. */
+  pageUrl: string;
 };
-
-export type RevampBlock =
-  | { type: "heading"; text: string }
-  | { type: "paragraph"; text: string }
-  | { type: "image"; imageId: string; caption?: string; afterParagraph: number };
 
 export type RevampArticle = {
   id: string;
   storyId: string;
-  headline: string;
-  dek: string;
-  byline?: string;
+  newspaper: NewspaperId;
+  category: string;
+  region: string;
+  language: "en" | "es";
+  /** Columnist strictly chosen from the 15 approved columnists. */
+  columnistName: string;
+  columnistBeat: string;
+  /** Revamped Heading. */
+  heading: string;
+  /** Revamped Sub Heading. */
+  subHeading: string;
+  /** Full revamped editorial Description (clean prose). */
+  description: string;
+  paragraphs: string[];
+  /** Extracted original image reference + credit (no image generation). */
+  imageSource: RevampImageSource;
   originalHeadline: string;
   sourceUrl: string;
   sourceName: string;
-  category: string;
-  region: string;
-  blocks: RevampBlock[];
-  cover: RevampImage | null;
-  images: RevampImage[];
   wordCount: number;
   createdAt: string;
   model: string;
   basis: "full-article" | "summary";
-  imageErrors: string[];
 };
 
-/** Streamed before the generated images finish rendering. */
-export type RevampArticlePreview = Omit<RevampArticle, "cover">;
+export type RevampArticlePreview = RevampArticle;
 
 export type RevampStage = {
-  stage: "scrape" | "rewrite" | "vision" | "render";
+  stage: "scrape" | "rewrite";
   label: string;
   detail?: string;
-  total?: number;
-  completed?: number;
 };
 
 export type NewsChatSession = {
   id: string;
   title: string;
+  newspaper: NewspaperId;
   messages: NewsChatMessage[];
   runs: NewsResearchRun[];
   latestStories: NewsStory[];
   revamps: RevampArticle[];
   category: string;
   region: string;
-  /** Active research topic carried across turns. */
   topic?: string;
-  /** Sub-queries generated for the active topic, reused on follow-ups. */
   subQueries?: string[];
-  /** Source URLs already shown, excluded from follow-up results. */
   seenStoryUrls?: string[];
   createdAt: string;
   updatedAt: string;
@@ -219,14 +197,10 @@ export type NewsChatSession = {
 export type NewsChatRequest = {
   chatId?: string;
   message?: string;
-  /**
-   * Set ONLY when a top UI category pill is explicitly clicked. A typed chat
-   * message never carries a sticky category; typed topics always win.
-   */
+  newspaper?: NewspaperId;
   categoryOverride?: string;
   region?: string;
   language?: string;
-  /** Re-send from this user message: it and everything after it are replaced. */
   editMessageId?: string;
 };
 
@@ -250,18 +224,17 @@ export type NewsEngineStatus = {
   online: boolean;
   version?: string;
   crawl4ai?: boolean;
+  scrapling?: boolean;
+  trafilatura?: boolean;
+  googlenewsdecoder?: boolean;
+  agentReach?: boolean;
   message?: string;
 };
 
 export type NewsStatusResponse = {
   engine: NewsEngineStatus;
-  gemini: { configured: boolean };
-  images: {
-    configured: number;
-    healthy: number;
-    exhausted: number;
-    activeLabel: string | null;
-  };
+  gemini: { configured: boolean; available?: number; total?: number };
+  cloudflareText: { configured: boolean; model?: string };
   storage: { persistent: boolean; chats: number };
 };
 

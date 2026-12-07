@@ -7,17 +7,15 @@ from pydantic import BaseModel, Field, field_validator
 
 class SearchRequest(BaseModel):
     query: str | None = Field(default=None, max_length=300)
-    category: str = Field(default="global", max_length=60)
+    newspaper: str = Field(default="global", max_length=40)
+    category: str = Field(default="inmate-news", max_length=60)
     region: str | None = Field(default=None, max_length=12)
     language: str | None = Field(default=None, max_length=8)
-    limit: int = Field(default=5, ge=1, le=25)
+    limit: int = Field(default=10, ge=1, le=25)
     fresh: bool = False
-    # "category_desk" merges static category feeds; "custom" never does.
     mode: str | None = Field(default=None, max_length=20)
     subQueries: list[str] = Field(default_factory=list, max_length=4)
     excludeUrls: list[str] = Field(default_factory=list, max_length=500)
-    # Timeframe hint from the LLM refiner: "1h" | "24h" | "7d" | "30d" | "any".
-    # Progressive time expansion always widens to fill `limit`; never a hard cutoff.
     timeframe: str | None = Field(default=None, max_length=8)
 
     @field_validator("region")

@@ -1,22 +1,17 @@
-"""Live internet news discovery — a direct two-step research pipeline.
+"""Live internet news discovery — multi-channel + priority-outlet pipeline.
 
-Step 1 (handled upstream in ``src/server/news/chat.ts``): an LLM refines the
-user's message into a clean topic query, exact ``count`` and ``timeframe``.
-Step 2 (this module): the clean query fans out across three independent live
-channels —
+Channels combined in parallel:
+1. Priority Authentic Outlet RSS feeds (NBC, TMZ, NY Post, Page Six, ABC, CNN,
+   People, The Hollywood Gossip, HipHopDX + Spanish US / Justice / Sports).
+2. Google News RSS (with `googlenewsdecoder` unwrapping encrypted Google links
+   into genuine publisher URLs, plus priority-channel `site:` queries).
+3. Bing News RSS (direct publisher URLs).
+4. DuckDuckGo News (`ddgs`).
+5. `agent-reach` Web Search (Exa free semantic search fallback).
 
-1. Google News RSS,
-2. Bing News RSS,
-3. DuckDuckGo News —
-
-with **progressive time expansion**. The freshest stories (minutes/hours ago,
-up to 48h) are gathered first; if fewer than ``limit`` stories are found the
-search window automatically expands to 7d (1 week) and 30d (1 month), and
-finally to no time limit, until ``limit`` genuine relevant stories are
-collected. There is no domain allow-list, no tier gate and no
-two-independent-outlet verification bar: every matching real news link is
-returned, including single-source articles. Results are sorted newest-first
-with exact relative ages (``5m ago``, ``2h ago``, ``3d ago``).
+Priority channels are ranked ahead of Tier-2 fallback outlets so the 10 core
+authentic outlets appear first; when fewer than `limit` stories match, Tier-2
+authentic outlets fill the remainder up to `limit` (never fabricating copy).
 """
 
 from __future__ import annotations
@@ -37,26 +32,36 @@ import httpx
 from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 
+from agent_reach_bridge import agent_reach_web_search
 from config import (
     CACHE_TTL_SECONDS,
     CATEGORY_TERMS,
+    CUSTOM_CATEGORY,
     DEFAULT_LIMIT,
+    DEFAULT_NEWSPAPER,
     FEED_TIMEOUT_SECONDS,
+    PRIORITY_SITE_OPERATORS,
     PUBLISHER_DOMAINS,
     QUERY_EXPANSIONS,
     SEARCH_TIMEOUT_SECONDS,
+    SPANISH_SITE_OPERATORS,
+    TIER2_US_FEEDS,
     USER_AGENT,
     authority_for,
     bing_news_feed,
+    build_broad_query,
     build_query,
     category_config,
     google_news_feed,
+    is_priority_domain,
+    newspaper_config,
     region_config,
 )
+from scrape import AsyncFetcher as _SCRAPLING_ASYNC_FETCHER, decode_google_news_url
 
-try:  # ddgs is the maintained fork of duckduckgo_search.
+try:
     from ddgs import DDGS
-except Exception:  # pragma: no cover - import is validated at startup
+except Exception:
     try:
         from duckduckgo_search import DDGS  # type: ignore[no-redef]
     except Exception:
@@ -80,24 +85,18 @@ STOPWORDS = {
     "might", "has", "have", "had", "do", "does", "did", "up", "down", "out",
     "off", "first", "last", "one", "two", "three", "how", "why", "what",
     "when", "where", "who", "which", "just", "now", "still", "yet", "very",
-    # command verbs / request filler are never topic terms
     "give", "show", "get", "find", "fetch", "research", "pull", "send", "search",
     "read", "list", "share", "provide", "display", "tell", "please", "latest",
-    "me", "us", "some",
-    "current", "recent", "top", "headlines", "story", "stories",
+    "me", "us", "some", "current", "recent", "top", "headlines", "story", "stories",
 }
 
-# Supported timeframe values shared with the LLM planner.
 TIMEFRAMES = ("1h", "24h", "7d", "30d", "any")
 
-# Progressive time expansion: freshest-first window ladder in hours.
-# Fresh stories (minutes/hours ago, up to 48h) first, then 7d, then 30d,
-# and finally no time limit at all — never a hard cutoff.
 PROGRESSIVE_WINDOWS_HOURS: tuple[float | None, ...] = (
-    48.0,            # fresh: minutes/hours ago, up to 48h
-    24.0 * 7,        # expand to 1 week
-    24.0 * 30,       # expand to 1 month
-    None,            # no time limit
+    48.0,
+    24.0 * 7,
+    24.0 * 30,
+    None,
 )
 
 _TIMEFRAME_HOURS: dict[str, float] = {
@@ -110,7 +109,7 @@ _TIMEFRAME_HOURS: dict[str, float] = {
 _HEADERS = {
     "User-Agent": USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.8,es;q=0.6,ar;q=0.5",
+    "Accept-Language": "en-US,en;q=0.8,es;q=0.7",
 }
 
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -128,10 +127,11 @@ class Candidate:
     via: str
     canonical_title: str
     title_tokens: frozenset[str] = field(default_factory=frozenset)
+    priority: bool = False
 
     def score(self) -> float:
-        """Recency score only — ordering is newest-first, no tier weighting."""
-        return max(0.0, 48.0 - hours_old(self.published)) / 48.0
+        recency = max(0.0, 48.0 - hours_old(self.published)) / 48.0
+        return recency + (2.0 if self.priority else 0.0)
 
 
 @dataclass
@@ -140,7 +140,6 @@ class Cluster:
 
     @property
     def domains(self) -> dict[str, Candidate]:
-        """Best candidate per distinct outlet (keyed by display name)."""
         best: dict[str, Candidate] = {}
         for candidate in self.candidates:
             key = (candidate.source_name or candidate.domain).strip().lower()
@@ -149,15 +148,14 @@ class Cluster:
                 best[key] = candidate
         return best
 
+    @property
+    def has_priority(self) -> bool:
+        return any(item.priority for item in self.candidates)
+
     def add(self, candidate: Candidate) -> None:
         if any(item is candidate for item in self.candidates):
             return
         self.candidates.append(candidate)
-
-
-# ---------------------------------------------------------------------------
-# Normalisation helpers
-# ---------------------------------------------------------------------------
 
 
 def clean_text(value: str | None, limit: int = 1200) -> str:
@@ -191,7 +189,6 @@ def canonical_url(value: str) -> str:
 
 
 def publisher_suffix(title: str) -> tuple[str, str | None]:
-    """Split 'Headline - Publisher' when the suffix is a known publisher."""
     cleaned = clean_text(title, 400)
     if " - " in cleaned:
         head, tail = cleaned.rsplit(" - ", 1)
@@ -204,7 +201,7 @@ def publisher_suffix(title: str) -> tuple[str, str | None]:
 def title_tokens(title: str) -> frozenset[str]:
     normalised, _ = publisher_suffix(title)
     lowered = normalised.lower().replace("’", "'")
-    tokens = re.findall(r"[a-z0-9][a-z0-9'-]+", lowered)
+    tokens = re.findall(r"[a-z0-9áéíóúüñ][a-z0-9áéíóúüñ'-]+", lowered)
     return frozenset(token for token in tokens if token not in STOPWORDS and len(token) > 1)
 
 
@@ -242,7 +239,6 @@ def hours_old(value: datetime | None) -> float:
 
 
 def relative_age_label(value: datetime | None) -> str:
-    """Exact relative age: ``5m ago``, ``2h ago``, ``3d ago``."""
     if value is None:
         return "recent"
     seconds = max(0.0, (datetime.now(timezone.utc) - value).total_seconds())
@@ -257,6 +253,17 @@ def relative_age_label(value: datetime | None) -> str:
     return f"{int(hours // 24)}d ago"
 
 
+def _display_name(domain: str, publisher_hint: str | None) -> str:
+    authority = authority_for(domain)
+    if authority:
+        return authority[0]
+    if publisher_hint:
+        return publisher_hint
+    host = domain.lower().removeprefix("www.")
+    label = host.split(".")[0] if host else domain
+    return label.title() or domain
+
+
 def make_candidate(
     *,
     title: str,
@@ -267,17 +274,11 @@ def make_candidate(
     via: str,
     source_name: str = "",
     publisher_domain: str | None = None,
+    newspaper: str = DEFAULT_NEWSPAPER,
 ) -> Candidate | None:
-    """Accept every genuine article link; only reject unusable rows.
-
-    No domain allow-list, no reputation tier gate, no single-source drop and
-    no clickbait/spam rejection — the story is kept exactly as the live
-    source published it.
-    """
     title = clean_text(title, 300)
     if len(title.strip()) < 3:
         return None
-    # Google News entries are suffixed with the publisher name.
     stripped_title, suffix_domain = publisher_suffix(title)
     if len(stripped_title.strip()) >= 3:
         title = stripped_title
@@ -285,10 +286,9 @@ def make_candidate(
     canonical = canonical_url(url)
     if not canonical:
         return None
-    # A source with no resolvable domain still carries a real link; attribute
-    # it honestly by host rather than dropping the story.
     domain = (domain or domain_of(canonical) or canonical.split("//", 1)[-1].split("/", 1)[0]).lower()
     display_name = source_name.strip() or _display_name(domain, publisher_domain or suffix_domain)
+    priority = is_priority_domain(domain, newspaper) or is_priority_domain(canonical, newspaper)
     return Candidate(
         title=title,
         url=canonical,
@@ -300,19 +300,8 @@ def make_candidate(
         via=via,
         canonical_title=stripped_title.lower(),
         title_tokens=title_tokens(title),
+        priority=priority,
     )
-
-
-def _display_name(domain: str, publisher_hint: str | None) -> str:
-    """Human display name for a source host; never drops the source."""
-    authority = authority_for(domain)
-    if authority:
-        return authority[0]
-    if publisher_hint:
-        return publisher_hint
-    host = domain.lower().removeprefix("www.")
-    label = host.split(".")[0] if host else domain
-    return label.title() or domain
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +317,7 @@ def _ddgs_collect(query: str, region: str, max_results: int) -> list[dict[str, A
         with DDGS(timeout=12) as client:
             results = client.news(
                 query,
-                region=region or "wt-wt",
+                region=region or "us-en",
                 safesearch="moderate",
                 max_results=max_results,
             )
@@ -339,8 +328,12 @@ def _ddgs_collect(query: str, region: str, max_results: int) -> list[dict[str, A
     return rows
 
 
-async def collect_ddgs(query: str, region: str, max_results: int = 40) -> list[Candidate]:
-    """DuckDuckGo News. No artificial recency cutoff; ordering is newest-first."""
+async def collect_ddgs(
+    query: str,
+    region: str,
+    max_results: int = 40,
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> list[Candidate]:
     try:
         rows = await asyncio.wait_for(
             asyncio.to_thread(_ddgs_collect, query, region, max_results),
@@ -358,6 +351,34 @@ async def collect_ddgs(query: str, region: str, max_results: int = 40) -> list[C
             published=parse_date(row.get("date") or row.get("published")),
             via="ddgs",
             source_name=str(row.get("source") or ""),
+            newspaper=newspaper,
+        )
+        if candidate:
+            candidates.append(candidate)
+    return candidates
+
+
+async def collect_agent_reach(
+    query: str,
+    limit: int = 8,
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> list[Candidate]:
+    """Use local `agent-reach` (Exa semantic search) as a supplemental web discovery channel."""
+    rows = await agent_reach_web_search(query, limit=limit)
+    candidates: list[Candidate] = []
+    for row in rows:
+        url = str(row.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            continue
+        candidate = make_candidate(
+            title=str(row.get("title") or ""),
+            url=url,
+            summary=str(row.get("text") or ""),
+            image=None,
+            published=parse_date(row.get("published_at")),
+            via="agent-reach",
+            source_name=str(row.get("author") or ""),
+            newspaper=newspaper,
         )
         if candidate:
             candidates.append(candidate)
@@ -365,13 +386,40 @@ async def collect_ddgs(query: str, region: str, max_results: int = 40) -> list[C
 
 
 async def fetch_feed(client: httpx.AsyncClient, url: str) -> list[dict[str, Any]]:
+    body: bytes | None = None
+    try_tls_bypass = False
     try:
         response = await asyncio.wait_for(client.get(url), timeout=FEED_TIMEOUT_SECONDS)
-        if response.status_code >= 400:
-            return []
-        body = response.content
-        if len(body) < 80:
-            return []
+        if response.status_code < 400 and len(response.content) >= 80:
+            body = response.content
+        elif response.status_code in (403, 406, 429):
+            try_tls_bypass = True
+    except Exception:
+        body = None
+
+    if body is None and try_tls_bypass and _SCRAPLING_ASYNC_FETCHER is not None:
+        try:
+            resp = await asyncio.wait_for(
+                _SCRAPLING_ASYNC_FETCHER.get(
+                    url,
+                    impersonate="chrome",
+                    stealthy_headers=True,
+                    retries=1,
+                    timeout=5.0,
+                    follow_redirects=True,
+                ),
+                timeout=6.0,
+            )
+            status = getattr(resp, "status", 0)
+            raw = getattr(resp, "body", b"") or b""
+            if status and status < 400 and len(raw) >= 80:
+                body = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", errors="ignore")
+        except Exception:
+            body = None
+
+    if not body:
+        return []
+    try:
         parsed = feedparser.parse(body)
         return [dict(entry) for entry in parsed.entries[:40]]
     except Exception:
@@ -405,7 +453,9 @@ def _entry_publisher(entry: dict[str, Any], feed_url: str) -> tuple[str, str | N
         href = source.get("href") or source.get("url")
         if href:
             domain = domain_of(str(href))
-            return name or _display_name(domain, None), domain or None
+            authority = authority_for(domain)
+            canonical_name = authority[0] if authority and authority[1] <= 3 else None
+            return canonical_name or name or _display_name(domain, None), domain or None
         if name:
             return name, None
     domain = domain_of(feed_url)
@@ -413,7 +463,12 @@ def _entry_publisher(entry: dict[str, Any], feed_url: str) -> tuple[str, str | N
     return (authority[0] if authority else _display_name(domain, None)), domain or None
 
 
-def feed_candidates(entries: list[dict[str, Any]], feed_url: str, via: str) -> list[Candidate]:
+def feed_candidates(
+    entries: list[dict[str, Any]],
+    feed_url: str,
+    via: str,
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> list[Candidate]:
     candidates: list[Candidate] = []
     for entry in entries:
         title = str(entry.get("title") or "")
@@ -435,24 +490,74 @@ def feed_candidates(entries: list[dict[str, Any]], feed_url: str, via: str) -> l
             via=via,
             source_name=publisher_name,
             publisher_domain=publisher_domain,
+            newspaper=newspaper,
         )
         if candidate:
             candidates.append(candidate)
     return candidates
 
 
-async def collect_google_news(client: httpx.AsyncClient, query: str, region: dict[str, str]) -> list[Candidate]:
-    """Google News RSS. No `when:` hard cutoff — progressive expansion handles recency."""
+async def _decode_bounded(urls: list[str]) -> list[str]:
+    sem = asyncio.Semaphore(4)
+
+    async def one(u: str) -> str:
+        if "news.google.com" not in u:
+            return u
+        async with sem:
+            try:
+                return await asyncio.wait_for(decode_google_news_url(u), timeout=4.5)
+            except Exception:
+                return u
+
+    results = await asyncio.gather(*(one(u) for u in urls), return_exceptions=True)
+    return [res if isinstance(res, str) else orig for orig, res in zip(urls, results)]
+
+
+async def _resolve_story_urls(stories: list[dict[str, Any]], newspaper: str) -> list[dict[str, Any]]:
+    """Decode encrypted Google News RSS URLs ONLY for top selected stories."""
+    to_decode = [s["sourceUrl"] for s in stories if "news.google.com" in s.get("sourceUrl", "")]
+    if not to_decode:
+        return stories
+    decoded_list = await _decode_bounded(to_decode)
+    decoded_map = dict(zip(to_decode, decoded_list))
+
+    for story in stories:
+        orig = story.get("sourceUrl", "")
+        resolved = decoded_map.get(orig, orig)
+        if resolved and resolved != orig and "news.google.com" not in resolved:
+            clean_resolved = canonical_url(resolved) or resolved
+            story["sourceUrl"] = clean_resolved
+            domain = domain_of(clean_resolved)
+            is_pri = story.get("priorityChannel") or is_priority_domain(domain, newspaper)
+            story["priorityChannel"] = bool(is_pri)
+            story["fallback"] = not bool(is_pri)
+            for src in story.get("verification", {}).get("sources", []):
+                if src.get("url") == orig:
+                    src["url"] = clean_resolved
+                    src["direct"] = True
+                    if domain:
+                        src["domain"] = domain
+    return stories
+
+
+async def collect_google_news(
+    client: httpx.AsyncClient,
+    query: str,
+    region: dict[str, str],
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> list[Candidate]:
     url = google_news_feed(query, region)
     entries = await fetch_feed(client, url)
+    if not entries:
+        return []
+
     candidates: list[Candidate] = []
-    for entry in entries:
+    for entry in entries[:30]:
         title = str(entry.get("title") or "")
+        link = str(entry.get("link") or "")
         summary = str(entry.get("summary") or "")
         publisher_name, publisher_domain = _entry_publisher(entry, url)
-        # Google RSS always suffixes the publisher; resolve it when feedparser
-        # did not expose a source element. Publisher-less entries are kept.
-        stripped, suffix_domain = publisher_suffix(title)
+        _, suffix_domain = publisher_suffix(title)
         publisher_domain = publisher_domain or suffix_domain
         published = parse_date(
             entry.get("published_parsed")
@@ -461,13 +566,14 @@ async def collect_google_news(client: httpx.AsyncClient, query: str, region: dic
         )
         candidate = make_candidate(
             title=title,
-            url=str(entry.get("link") or ""),
+            url=link,
             summary=summary,
             image=_entry_image(entry),
             published=published,
             via="google-news",
             source_name=publisher_name,
             publisher_domain=publisher_domain,
+            newspaper=newspaper,
         )
         if candidate:
             candidates.append(candidate)
@@ -475,7 +581,6 @@ async def collect_google_news(client: httpx.AsyncClient, query: str, region: dic
 
 
 def _bing_target_url(link: str) -> str | None:
-    """Bing RSS wraps publisher links in an apiclick redirect."""
     try:
         target = parse_qs(urlparse(link).query).get("url", [link])[0]
     except Exception:
@@ -485,8 +590,12 @@ def _bing_target_url(link: str) -> str | None:
     return target
 
 
-async def collect_bing_news(client: httpx.AsyncClient, query: str, region: dict[str, str]) -> list[Candidate]:
-    """Bing News RSS. No domain allow-list, no syndication drop, no tier gate."""
+async def collect_bing_news(
+    client: httpx.AsyncClient,
+    query: str,
+    region: dict[str, str],
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> list[Candidate]:
     url = bing_news_feed(query, region)
     entries = await fetch_feed(client, url)
     candidates: list[Candidate] = []
@@ -506,25 +615,32 @@ async def collect_bing_news(client: httpx.AsyncClient, query: str, region: dict[
             title=str(entry.get("title") or ""),
             url=target,
             summary=str(entry.get("summary") or ""),
-            image=None,  # Bing thumbnails are not publisher imagery.
+            image=None,
             published=published,
             via="bing-news",
             source_name=source,
             publisher_domain=domain or None,
+            newspaper=newspaper,
         )
         if candidate:
             candidates.append(candidate)
     return candidates
 
 
-async def collect_outlet_feeds(client: httpx.AsyncClient, feeds: list[str]) -> list[Candidate]:
+async def collect_outlet_feeds(
+    client: httpx.AsyncClient,
+    feeds: list[str],
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> list[Candidate]:
+    if not feeds:
+        return []
     tasks = [fetch_feed(client, feed) for feed in feeds]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     candidates: list[Candidate] = []
     for feed, entries in zip(feeds, results):
         if isinstance(entries, Exception):
             continue
-        candidates.extend(feed_candidates(entries, feed, "outlet-rss"))
+        candidates.extend(feed_candidates(entries, feed, "outlet-rss", newspaper=newspaper))
     return candidates
 
 
@@ -555,7 +671,6 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
         existing = seen.get(key)
         if existing is None or candidate.score() > existing.score():
             seen[key] = candidate
-    # Also collapse syndicated copies from the same publisher with the same title.
     deduped: dict[tuple[str, frozenset[str]], Candidate] = {}
     for candidate in seen.values():
         key = (candidate.domain, candidate.title_tokens)
@@ -568,7 +683,7 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
 def cluster_candidates(candidates: list[Candidate]) -> tuple[list[Cluster], int]:
     clusters: list[Cluster] = []
     merged = 0
-    for candidate in sorted(candidates, key=lambda item: -hours_old(item.published)):
+    for candidate in sorted(candidates, key=lambda item: (not item.priority, -hours_old(item.published))):
         best: Cluster | None = None
         best_score = 0.0
         for cluster in clusters:
@@ -609,7 +724,6 @@ def cluster_relevance(cluster: Cluster, query: str) -> float:
 
 
 def relevance_terms(category: str, custom_query: str) -> tuple[str, ...]:
-    """Topic phrases used to keep a desk or custom query on-topic."""
     if custom_query.strip():
         base = title_tokens(custom_query)
         terms = set(base)
@@ -638,26 +752,25 @@ def cluster_matches(cluster: Cluster, terms: tuple[str, ...], min_matches: int =
     return hits >= min_matches
 
 
-def days_label(cluster: Cluster) -> str:
-    return relative_age_label(cluster_recency(cluster))
-
-
-# ---------------------------------------------------------------------------
-# Story building
-# ---------------------------------------------------------------------------
-
-
-def build_story(cluster: Cluster, query: str, category: str, region: str) -> dict[str, Any] | None:
-    """One genuine real-world story. No verification bar, no source minimum."""
+def build_story(
+    cluster: Cluster,
+    query: str,
+    category: str,
+    region: str,
+    newspaper: str = DEFAULT_NEWSPAPER,
+) -> dict[str, Any] | None:
     if not cluster.candidates:
         return None
     published = cluster_recency(cluster)
     domains = cluster.domains
-    ordered = sorted(domains.values(), key=lambda item: -(item.published.timestamp() if item.published else 0.0))
+    ordered = sorted(
+        domains.values(),
+        key=lambda item: (item.priority, item.published.timestamp() if item.published else 0.0),
+        reverse=True,
+    )
     if not ordered:
         return None
     primary = ordered[0]
-    # Prefer a candidate with a summary and an image while keeping the newest.
     if not primary.summary:
         with_summary = next((item for item in ordered if item.summary), None)
         if with_summary:
@@ -668,6 +781,7 @@ def build_story(cluster: Cluster, query: str, category: str, region: str) -> dic
             "name": item.source_name,
             "domain": item.domain,
             "url": item.url,
+            "direct": "news.google.com" not in item.url,
         }
         for item in ordered[:6]
     ]
@@ -682,7 +796,6 @@ def build_story(cluster: Cluster, query: str, category: str, region: str) -> dic
         summary = summary[:617].rstrip() + "…"
 
     image = primary.image or next((item.image for item in cluster.candidates if item.image), None)
-
     story_id = "story_" + hashlib.sha1(
         (primary.canonical_title + "|" + primary.domain).encode("utf-8")
     ).hexdigest()[:14]
@@ -691,50 +804,53 @@ def build_story(cluster: Cluster, query: str, category: str, region: str) -> dic
     if source_count > 1:
         badge += f" + {source_count - 1} more"
 
+    priority_hit = primary.priority or cluster.has_priority
+
     return {
         "id": story_id,
         "headline": headline,
         "summary": summary,
+        "newspaper": newspaper,
         "category": category,
         "region": region,
         "sourceName": primary.source_name,
         "sourceUrl": primary.url,
         "imageUrl": image,
+        "imageSourceCredit": primary.source_name if image else None,
         "publishedAt": iso(published),
         "publishedLabel": published_label,
+        "priorityChannel": priority_hit,
+        "fallback": not priority_hit,
         "verification": {
             "verified": source_count >= 2,
             "sourceCount": source_count,
             "badge": badge,
-            "confidence": 1.0,
+            "confidence": 1.0 if priority_hit else 0.75,
             "sources": sources,
         },
         "score": round(
-            max(0.0, 5.0 - hours_old(published) / 12.0)
+            (3.0 if priority_hit else 0.0)
+            + max(0.0, 5.0 - hours_old(published) / 12.0)
             + cluster_relevance(cluster, query),
             3,
         ),
     }
 
 
-def _newest_key(story: dict[str, Any]) -> float:
+def _story_sort_key(story: dict[str, Any]) -> tuple[int, int, float]:
+    priority_flag = 1 if story.get("priorityChannel") else 0
+    direct_flag = 0 if "news.google.com" in str(story.get("sourceUrl", "")) else 1
     raw = story.get("publishedAt")
-    if not raw:
-        return float("-inf")
-    parsed = parse_date(raw)
-    return parsed.timestamp() if parsed else float("-inf")
+    parsed = parse_date(raw) if raw else None
+    ts = parsed.timestamp() if parsed else float("-inf")
+    return (priority_flag, direct_flag, ts)
 
 
-def _sort_newest_first(stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(stories, key=_newest_key, reverse=True)
+def _sort_priority_then_newest(stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(stories, key=_story_sort_key, reverse=True)
 
 
 def _window_ladder(timeframe: str | None) -> list[float | None]:
-    """Progressive time expansion ordered freshest-first.
-
-    Starts at the requested ``timeframe`` (when stricter than 48h), then the
-    standard fresh-48h round, 7d, 30d and finally no time limit at all.
-    """
     tf = (timeframe or "any").strip().lower()
     first = _TIMEFRAME_HOURS.get(tf)
     ladder: list[float | None] = []
@@ -747,9 +863,8 @@ def _window_ladder(timeframe: str | None) -> list[float | None]:
             continue
         if hours not in ladder:
             ladder.append(hours)
-    # Fresh-first ordering: 1h before 48h before 7d before 30d.
     ladder.sort(key=lambda hours: (hours is None, hours if hours is not None else 0.0))
-    ladder.append(None)  # always end with no hard cutoff
+    ladder.append(None)
     return ladder
 
 
@@ -757,19 +872,75 @@ def _within_window(candidate: Candidate, window_hours: float | None) -> bool:
     if window_hours is None:
         return True
     if candidate.published is None:
-        # Undated articles only enter once the window has fully expanded.
         return False
     return hours_old(candidate.published) <= window_hours
 
 
-# ---------------------------------------------------------------------------
-# Main pipeline
-# ---------------------------------------------------------------------------
+def _tag_priority(candidates: list[Candidate], newspaper: str) -> list[Candidate]:
+    for candidate in candidates:
+        candidate.priority = is_priority_domain(candidate.domain, newspaper) or is_priority_domain(candidate.url, newspaper)
+    return candidates
+
+
+def _diversify_stories(stories: list[dict[str, Any]], cap: int, per_outlet: int = 3) -> list[dict[str, Any]]:
+    """Select up to `per_outlet` per source first so no single outlet monopolizes all 10 slots."""
+    selected: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    deferred: list[dict[str, Any]] = []
+    for story in stories:
+        key = str(story.get("sourceName") or "source").strip().lower()
+        used = counts.get(key, 0)
+        if used < per_outlet:
+            selected.append(story)
+            counts[key] = used + 1
+            if len(selected) >= cap:
+                return selected
+        else:
+            deferred.append(story)
+    for story in deferred:
+        selected.append(story)
+        if len(selected) >= cap:
+            break
+    return selected
+
+
+def _select_from_candidates(
+    candidates: list[Candidate],
+    *,
+    terms: tuple[str, ...],
+    windows: list[float | None],
+    resolved_query: str,
+    category_id: str,
+    resolved_region: str,
+    paper_id: str,
+    limit: int,
+) -> tuple[list[dict[str, Any]], list[Cluster], list[Cluster], int, int]:
+    clusters, merged = cluster_candidates(candidates)
+    on_topic = [cluster for cluster in clusters if cluster_matches(cluster, terms, 1)]
+    off_topic = len(clusters) - len(on_topic)
+
+    stories: list[dict[str, Any]] = []
+    for window in windows:
+        pool = [cluster for cluster in on_topic if any(_within_window(item, window) for item in cluster.candidates)]
+        candidates_in_window = [item for cluster in pool for item in cluster.candidates if _within_window(item, window)]
+        scoped_clusters = cluster_candidates(candidates_in_window)[0] if candidates_in_window else pool
+        scoped = [cluster for cluster in scoped_clusters if cluster_matches(cluster, terms, 1)]
+        built = [
+            story
+            for story in (build_story(cluster, resolved_query, category_id, resolved_region, paper_id) for cluster in scoped)
+            if story is not None
+        ]
+        stories = _sort_priority_then_newest(built)
+        if len(stories) >= limit:
+            break
+
+    return stories, clusters, on_topic, off_topic, merged
 
 
 async def _run_search(
     *,
     query: str,
+    newspaper: str = DEFAULT_NEWSPAPER,
     category: str,
     region: str,
     language: str,
@@ -779,104 +950,163 @@ async def _run_search(
     exclude_urls: list[str] | None = None,
     timeframe: str | None = None,
 ) -> dict[str, Any]:
+    paper_id, paper_cfg = newspaper_config(newspaper)
     category_id, config = category_config(category)
     region_info = region_config(region, language, category_id)
     resolved_region = region_info["region"]
     resolved_language = region_info["language"]
-    resolved_query = build_query(category_id, config, query)
+    resolved_query = build_query(category_id, config, query, paper_id)
 
-    # `mode`: "category_desk" = full category feed merge (no custom query);
-    # anything else = custom topic search. Static category feeds are merged
-    # ONLY in category_desk mode so a topic search is never polluted with
-    # unrelated general World RSS.
     resolved_mode = (mode or "").strip().lower()
     if not resolved_mode:
         resolved_mode = "category_desk" if not query.strip() else "custom"
     merge_static_feeds = resolved_mode == "category_desk"
-    feeds = [str(item) for item in config["feeds"]] if merge_static_feeds else []  # type: ignore[index]
 
-    google_queries = [resolved_query]
-    # Caller-supplied sub-queries for the active topic (deduped).
+    feeds: list[str] = []
+    if merge_static_feeds:
+        seen_feeds: set[str] = set()
+        for url in [*(config.get("feeds") or []), *(paper_cfg.get("feeds") or [])]:  # type: ignore[union-attr]
+            s = str(url)
+            if s and s not in seen_feeds:
+                seen_feeds.add(s)
+                feeds.append(s)
+
+    site_group_1 = " OR ".join(f"site:{d}" for d in PRIORITY_SITE_OPERATORS[:5])
+    site_group_2 = " OR ".join(f"site:{d}" for d in PRIORITY_SITE_OPERATORS[5:])
+    google_queries: list[str] = [resolved_query]
+
+    if merge_static_feeds and category_id != CUSTOM_CATEGORY:
+        google_queries.append(f"({resolved_query}) ({site_group_1})")
+        google_queries.append(f"({resolved_query}) ({site_group_2})")
+        if paper_id == "spanish":
+            es_sites = " OR ".join(f"site:{d}" for d in SPANISH_SITE_OPERATORS)
+            google_queries.append(f"({resolved_query}) ({es_sites})")
+        elif paper_id == "urban" and category_id not in ("music", "celebrity-gossip", "entertainment"):
+            google_queries.append(f"({resolved_query}) (urban OR culture OR hip hop OR community)")
+        elif paper_id == "sports" and category_id != "sports":
+            google_queries.append(f"({resolved_query}) (athlete OR sports OR NFL OR NBA)")
+
     for extra in sub_queries or []:
         extra = extra.strip()
         if extra and extra.lower() != resolved_query.lower() and extra not in google_queries:
             google_queries.append(extra)
+
+    feed_count = 4 + len(feeds)
+    excluded = {canonical_url(url) for url in (exclude_urls or []) if canonical_url(url)}
+    terms = relevance_terms(category_id, query)
+    windows = _window_ladder(timeframe)
 
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(FEED_TIMEOUT_SECONDS, connect=4.0),
         headers=_HEADERS,
         follow_redirects=True,
     ) as client:
-        tasks: list[Any] = [
-            collect_ddgs(resolved_query, resolved_region, max(40, limit * 6)),
+        pass1_tasks: list[Any] = [
+            collect_ddgs(resolved_query, resolved_region, max(40, limit * 5)),
             collect_bing_news(client, resolved_query, region_info),
             collect_outlet_feeds(client, feeds),
+            collect_agent_reach(resolved_query, limit=min(10, max(5, limit))),
         ]
-        tasks.extend(collect_google_news(client, item, region_info) for item in google_queries)
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        pass1_tasks.extend(collect_google_news(client, item, region_info) for item in google_queries[:5])
+        results = await asyncio.gather(*pass1_tasks, return_exceptions=True)
 
-    batches: list[list[Candidate]] = []
-    for result in results:
-        if isinstance(result, Exception):
-            continue
-        batches.append(result)
-
-    collected = [candidate for batch in batches for candidate in batch]
-    candidates = dedupe_candidates(collected)
-
-    # Exclude stories/sources already shown (multi-turn deduplication).
-    excluded = {canonical_url(url) for url in (exclude_urls or []) if canonical_url(url)}
-    if excluded:
-        candidates = [candidate for candidate in candidates if canonical_url(candidate.url) not in excluded]
-
-    clusters, merged = cluster_candidates(candidates)
-    terms = relevance_terms(category_id, query)
-    min_matches = 1
-    on_topic = [
-        cluster for cluster in clusters if cluster_matches(cluster, terms, min_matches)
-    ]
-    off_topic = len(clusters) - len(on_topic)
-
-
-    # ------------------------------------------------------------------
-    # Progressive time expansion: fresh (<=48h) first, then 7d, then 30d,
-    # then no time limit, until `limit` genuine relevant stories are found.
-    # ------------------------------------------------------------------
-    stories: list[dict[str, Any]] = []
-    windows = _window_ladder(timeframe)
-    for window in windows:
-        pool = [cluster for cluster in on_topic if any(_within_window(item, window) for item in cluster.candidates)]
-        # Re-cluster within the fresh window when expanding so merges stay honest.
-        candidates_in_window = [item for cluster in pool for item in cluster.candidates if _within_window(item, window)]
-        scoped_clusters = cluster_candidates(candidates_in_window)[0] if candidates_in_window else pool
-        scoped = [cluster for cluster in scoped_clusters if cluster_matches(cluster, terms, min_matches)]
-        built = [
-            story
-            for story in (build_story(cluster, resolved_query, category_id, resolved_region) for cluster in scoped)
-            if story is not None
+        collected: list[Candidate] = [
+            candidate
+            for result in results
+            if not isinstance(result, Exception)
+            for candidate in result
         ]
-        stories = _sort_newest_first(built)
-        if len(stories) >= limit:
-            break
+        candidates = _tag_priority(dedupe_candidates(collected), paper_id)
+        if excluded:
+            candidates = [c for c in candidates if canonical_url(c.url) not in excluded]
 
-    stories = _sort_newest_first(stories)[:limit]
+        stories, clusters, on_topic, off_topic, merged = _select_from_candidates(
+            candidates,
+            terms=terms,
+            windows=windows,
+            resolved_query=resolved_query,
+            category_id=category_id,
+            resolved_region=resolved_region,
+            paper_id=paper_id,
+            limit=limit,
+        )
 
-    # Never repeat a story/source already shown or duplicated in this run.
-    seen_titles: set[str] = set()
-    seen_urls: set[str] = set()
-    deduped: list[dict[str, Any]] = []
-    for story in stories:
-        title_key = re.sub(r"\W+", "", story["headline"].lower())[:80]
-        if title_key in seen_titles or story["sourceUrl"] in seen_urls:
-            continue
-        seen_titles.add(title_key)
-        seen_urls.add(story["sourceUrl"])
-        deduped.append(story)
-    stories = _sort_newest_first(deduped)[:limit]
+        # Pass 2: Tier-2 & broad waterfall when Pass 1 yielded < limit stories on a category desk.
+        if merge_static_feeds and category_id != CUSTOM_CATEGORY and len(stories) < limit:
+            broad_q = build_broad_query(category_id, config, paper_id)
+            tier2_extra = [u for u in TIER2_US_FEEDS if u not in feeds][:6]
+            feed_count += len(tier2_extra)
+            pass2_tasks: list[Any] = [
+                collect_google_news(client, broad_q, region_info),
+                collect_google_news(client, f"({broad_q}) ({site_group_1} OR {site_group_2})", region_info),
+                collect_bing_news(client, broad_q, region_info),
+                collect_ddgs(broad_q, resolved_region, max(30, limit * 3)),
+                collect_outlet_feeds(client, tier2_extra),
+            ]
+            try:
+                pass2_results = await asyncio.wait_for(
+                    asyncio.gather(*pass2_tasks, return_exceptions=True),
+                    timeout=9.0,
+                )
+                for result in pass2_results:
+                    if not isinstance(result, Exception):
+                        collected.extend(result)
+            except asyncio.TimeoutError:
+                pass
+
+            candidates = _tag_priority(dedupe_candidates(collected), paper_id)
+            if excluded:
+                candidates = [c for c in candidates if canonical_url(c.url) not in excluded]
+            stories, clusters, on_topic, off_topic, merged = _select_from_candidates(
+                candidates,
+                terms=terms,
+                windows=windows,
+                resolved_query=resolved_query,
+                category_id=category_id,
+                resolved_region=resolved_region,
+                paper_id=paper_id,
+                limit=limit,
+            )
+
+        # Tier C: if still < limit on a category desk, fill cleanly from priority/desk clusters (flagged fallback=True).
+        if merge_static_feeds and len(stories) < limit and off_topic > 0:
+            existing_urls = {s["sourceUrl"] for s in stories}
+            on_topic_ids = {id(c) for c in on_topic}
+            extra_clusters = [c for c in clusters if id(c) not in on_topic_ids]
+            for cluster in extra_clusters:
+                s = build_story(cluster, resolved_query, category_id, resolved_region, paper_id)
+                if s and s["sourceUrl"] not in existing_urls:
+                    s["fallback"] = True
+                    stories.append(s)
+                    existing_urls.add(s["sourceUrl"])
+                if len(stories) >= limit + 6:
+                    break
+
+        stories = _sort_priority_then_newest(stories)
+
+        seen_titles: set[str] = set()
+        seen_urls: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for story in stories:
+            title_key = re.sub(r"\W+", "", story["headline"].lower())[:80]
+            if title_key in seen_titles or story["sourceUrl"] in seen_urls:
+                continue
+            seen_titles.add(title_key)
+            seen_urls.add(story["sourceUrl"])
+            deduped.append(story)
+
+        selected = _diversify_stories(deduped, limit + 4, per_outlet=3)
+        if selected:
+            try:
+                selected = await asyncio.wait_for(_resolve_story_urls(selected, paper_id), timeout=11.0)
+            except asyncio.TimeoutError:
+                pass
+        stories = _diversify_stories(_sort_priority_then_newest(selected), limit, per_outlet=3)
 
     for index, story in enumerate(stories, start=1):
         story["rank"] = index
 
+    priority_hits = sum(1 for story in stories if story.get("priorityChannel"))
     now = datetime.now(timezone.utc)
     note = None
     if not stories:
@@ -887,6 +1117,8 @@ async def _run_search(
     return {
         "engine": "research-engine",
         "generatedAt": iso(now),
+        "newspaper": paper_id,
+        "newspaperLabel": str(paper_cfg["label"]),
         "category": category_id,
         "categoryLabel": str(config["label"]),
         "region": resolved_region,
@@ -899,7 +1131,8 @@ async def _run_search(
             "clusters": len(clusters),
             "offTopicDropped": off_topic,
             "mergedDuplicates": merged,
-            "feeds": 3 + len(feeds),
+            "feeds": feed_count,
+            "priorityHits": priority_hits,
         },
         "note": note,
     }
@@ -908,6 +1141,7 @@ async def _run_search(
 async def run_search(
     *,
     query: str | None,
+    newspaper: str = DEFAULT_NEWSPAPER,
     category: str,
     region: str | None,
     language: str | None,
@@ -918,10 +1152,12 @@ async def run_search(
     exclude_urls: list[str] | None = None,
     timeframe: str | None = None,
 ) -> dict[str, Any]:
+    paper_id, paper_cfg = newspaper_config(newspaper)
     category_id, _ = category_config(category)
-    region_info = region_config(region, language, category_id)
+    region_info = region_config(region or str(paper_cfg["region"]), language or str(paper_cfg["language"]), category_id)
     key = json.dumps(
         {
+            "p": paper_id,
             "q": (query or "").strip().lower()[:240],
             "c": category_id,
             "r": region_info["region"],
@@ -943,6 +1179,7 @@ async def run_search(
         result = await asyncio.wait_for(
             _run_search(
                 query=query or "",
+                newspaper=paper_id,
                 category=category_id,
                 region=region_info["region"],
                 language=region_info["language"],

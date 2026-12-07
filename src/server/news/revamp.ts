@@ -1,68 +1,66 @@
 /**
- * News Revamp orchestration.
+ * Text-only Columnist Revamp orchestration (zero image generation).
  *
- * scrape → Gemini editorial rewrite + reference-image acquisition →
- * scene-faithful image pipeline (reference edit, then vision-guided fallback) →
- * news-specific asset storage → persisted article.
+ * scrape → Gemini editorial rewrite (with Cloudflare text fallback) →
+ * exact format:
+ *   - By Columnist (strictly from the 15 approved columnists)
+ *   - Heading
+ *   - Sub Heading
+ *   - Description (multi-paragraph clean editorial prose)
+ *   - Image Source (original article photo URL + credit + source page link)
  *
- * The pipeline owns every provider call; this module only plans, saves and
- * persists the resulting article.
+ * When `newspaper === "spanish"` (or Spanish region/language), output is
+ * written strictly in natural Spanish for U.S. Spanish-speaking inmates.
  */
 
 import { randomUUID } from "node:crypto";
+import {
+  COLUMNISTS,
+  columnistForCategory,
+  findColumnistByName,
+  type NewspaperId,
+} from "@/lib/news/catalog";
 import type {
   NewsChatMessage,
   NewsChatSession,
   NewsStory,
   RevampArticle,
   RevampArticlePreview,
-  RevampBlock,
-  RevampImage,
   RevampStage,
 } from "@/lib/news/types";
 import { BrandingError } from "@/server/brandingStudio/errors";
-import { geminiClient } from "@/server/brandingStudio/geminiClient";
-import { newsMaxImages } from "./config";
-import { isRecord } from "./normalize";
-import { scrapeNews, type ScrapedArticle, type ScrapedImage } from "./researchClient";
-import { newNewsMessageId, mutateNewsChat } from "./store";
-import { saveNewsAsset } from "./assetStore";
-import { fetchEditorialImage, type EditorialImage } from "./referenceImage";
-import {
-  generateEditorialVisuals,
-  type EditorialVisualOutput,
-  type EditorialVisualRequest,
-} from "./imagePipeline";
+import type { GeminiClient } from "@/server/brandingStudio/geminiClient";
+import { isRecord, normalizeNewspaperId } from "./normalize";
+import { scrapeNews, type ScrapedArticle } from "./researchClient";
+import { mutateNewsChat, newNewsMessageId } from "./store";
+import { generateNewsJson } from "./textAi";
 
-type RewriteSection = { heading: string; paragraphs: string[] };
-type RewritePayload = { headline: string; dek: string; sections: RewriteSection[] };
+type RewritePayload = {
+  columnistName?: string;
+  heading: string;
+  subHeading: string;
+  paragraphs: string[];
+};
 
 export type RevampInput = {
   chat: NewsChatSession;
   story: NewsStory;
+  newspaper?: NewspaperId;
   signal?: AbortSignal;
   onStage?: (stage: RevampStage) => void;
   onPreview?: (preview: RevampArticlePreview) => void;
+  deps?: { client?: Pick<GeminiClient, "json">; allowCloudflareFallback?: boolean };
 };
 
 const REWRITE_SCHEMA: Record<string, unknown> = {
   type: "OBJECT",
   properties: {
-    headline: { type: "STRING" },
-    dek: { type: "STRING" },
-    sections: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: {
-          heading: { type: "STRING" },
-          paragraphs: { type: "ARRAY", items: { type: "STRING" } },
-        },
-        required: ["heading", "paragraphs"],
-      },
-    },
+    columnistName: { type: "STRING" },
+    heading: { type: "STRING" },
+    subHeading: { type: "STRING" },
+    paragraphs: { type: "ARRAY", items: { type: "STRING" } },
   },
-  required: ["headline", "dek", "sections"],
+  required: ["heading", "subHeading", "paragraphs"],
 };
 
 function cleanProse(value: string): string {
@@ -79,32 +77,47 @@ function cleanProse(value: string): string {
 
 function normalizeRewrite(raw: unknown): RewritePayload | null {
   if (!isRecord(raw)) return null;
-  const headline = cleanProse(typeof raw.headline === "string" ? raw.headline : "").slice(0, 220);
-  const dek = cleanProse(typeof raw.dek === "string" ? raw.dek : "").slice(0, 420);
-  if (headline.length < 12 || dek.length < 12) return null;
+  const heading = cleanProse(
+    typeof raw.heading === "string"
+      ? raw.heading
+      : typeof raw.headline === "string"
+        ? raw.headline
+        : "",
+  ).slice(0, 220);
+  const subHeading = cleanProse(
+    typeof raw.subHeading === "string"
+      ? raw.subHeading
+      : typeof raw.dek === "string"
+        ? raw.dek
+        : "",
+  ).slice(0, 420);
+  if (heading.length < 10 || subHeading.length < 10) return null;
 
-  if (!Array.isArray(raw.sections)) return null;
-  const sections: RewriteSection[] = [];
-  for (const entry of raw.sections) {
-    if (!isRecord(entry)) continue;
-    const heading = cleanProse(typeof entry.heading === "string" ? entry.heading : "").slice(0, 180);
-    if (!Array.isArray(entry.paragraphs)) continue;
-    const paragraphs = entry.paragraphs
+  let paragraphs: string[] = [];
+  if (Array.isArray(raw.paragraphs)) {
+    paragraphs = raw.paragraphs
       .filter((value): value is string => typeof value === "string")
       .map((value) => cleanProse(value).slice(0, 6000))
-      .filter((value) => value.length >= 30)
-      .slice(0, 12);
-    if (paragraphs.length === 0) continue;
-    sections.push({ heading, paragraphs });
-    if (sections.length >= 8) break;
+      .filter((value) => value.length >= 25)
+      .slice(0, 14);
+  } else if (typeof raw.description === "string") {
+    paragraphs = raw.description
+      .split(/\n{2,}/)
+      .map((value) => cleanProse(value).slice(0, 6000))
+      .filter((value) => value.length >= 25)
+      .slice(0, 14);
   }
-  if (sections.length === 0) return null;
-  const totalWords = sections.reduce(
-    (count, section) => count + section.paragraphs.reduce((sum, paragraph) => sum + paragraph.split(/\s+/).length, 0),
-    0,
-  );
-  if (totalWords < 140) return null;
-  return { headline, dek, sections };
+
+  if (paragraphs.length === 0) return null;
+  const totalWords = paragraphs.reduce((sum, p) => sum + p.split(/\s+/).filter(Boolean).length, 0);
+  if (totalWords < 110) return null;
+
+  return {
+    ...(typeof raw.columnistName === "string" ? { columnistName: cleanProse(raw.columnistName) } : {}),
+    heading,
+    subHeading,
+    paragraphs,
+  };
 }
 
 function ensureNotAborted(signal?: AbortSignal): void {
@@ -117,7 +130,7 @@ function safeStage(onStage: RevampInput["onStage"], stage: RevampStage): void {
   try {
     onStage?.(stage);
   } catch {
-    // A closed SSE stream must never abort a server-side generation.
+    // Ignore closed SSE streams.
   }
 }
 
@@ -129,7 +142,17 @@ function syntheticScrape(story: NewsStory): ScrapedArticle {
     siteName: story.sourceName,
     byline: "",
     excerpt: summary,
-    coverImage: null,
+    coverImage: story.imageUrl
+      ? {
+          url: story.imageUrl,
+          alt: story.headline,
+          caption: "",
+          context: summary,
+          paragraphIndex: 0,
+          role: "cover",
+        }
+      : null,
+    imageCredit: story.imageSourceCredit || story.sourceName,
     images: [],
     sections: [{ heading: "", paragraphs: [summary] }],
     paragraphs: summary
@@ -146,530 +169,312 @@ async function scrapeWithFallback(
   story: NewsStory,
   signal?: AbortSignal,
 ): Promise<{ article: ScrapedArticle; basis: "full-article" | "summary" }> {
+  const summaryWords = story.summary.trim().split(/\s+/).filter(Boolean).length;
+  const headlineWords = story.headline.trim().split(/\s+/).filter(Boolean).length;
+  const hasUsableSummary =
+    summaryWords >= 10 || (headlineWords >= 5 && story.summary.trim().length >= 30);
+
   try {
     const article = await scrapeNews(story.sourceUrl, signal, story.headline);
-    if (article.wordCount >= 80) return { article, basis: "full-article" };
-    if (story.summary.split(/\s+/).length < 30) {
-      throw new BrandingError(
-        "error",
-        "That publisher returned too little article text to rewrite safely. Pick another verified story.",
-        422,
-      );
-    }
-    return { article: syntheticScrape(story), basis: "summary" };
+    if (article.wordCount >= 60) return { article, basis: "full-article" };
+    if (hasUsableSummary) return { article: syntheticScrape(story), basis: "summary" };
+    throw new BrandingError(
+      "error",
+      "That publisher returned too little article text to rewrite safely. Pick another verified story.",
+      422,
+    );
   } catch (error) {
     if (signal?.aborted) {
       throw new BrandingError("timeout", "The revamp was cancelled before it completed.", 499);
     }
-    if (story.summary.split(/\s+/).length < 30) throw error;
-    return { article: syntheticScrape(story), basis: "summary" };
+    if (hasUsableSummary) return { article: syntheticScrape(story), basis: "summary" };
+    throw error;
   }
 }
 
-type SelectedSource = {
-  role: "cover" | "inline";
-  source: ScrapedImage | null;
-  index: number;
-};
-
-// Sidebar images must never leak into revamp references. The scrape stage
-// only returns images inside the primary article body; this is a defensive
-// second filter dropping anything that still smells like an avatar, logo,
-// ad or related-article thumbnail.
-const BAD_REFERENCE_MARKERS = /(avatar|logo|icon|sprite|favicon|placeholder|tracking|pixel|advert|advertisement|sponsor|sidebar|related|recommended|author|byline|profile|headshot|contributor|masthead)/i;
-
-function isUsableReference(image: ScrapedImage): boolean {
-  const haystack = `${image.url} ${image.alt} ${image.caption}`;
-  return !BAD_REFERENCE_MARKERS.test(haystack);
-}
-
-function selectSources(scrape: ScrapedArticle, story: NewsStory, max: number): SelectedSource[] {
-  const seen = new Set<string>();
-  const images: ScrapedImage[] = [];
-  const storyCover: ScrapedImage | null = story.imageUrl
-    ? {
-        url: story.imageUrl,
-        alt: story.headline,
-        caption: "",
-        context: story.summary,
-        paragraphIndex: null,
-        role: "cover",
-      }
-    : null;
-  // Original article-body images first; the story's own cover is only a
-  // last-resort fallback, never ahead of scraped article imagery.
-  for (const image of [scrape.coverImage, ...scrape.images, storyCover]) {
-    if (!image || seen.has(image.url)) continue;
-    if (!isUsableReference(image)) continue;
-    seen.add(image.url);
-    images.push(image);
-  }
-
-  if (images.length === 0) {
-    // No usable originals: create one cover and one contextual inline visual
-    // from the verified reporting, still fully generated and downloadable.
-    return [
-      { role: "cover", source: null, index: 0 },
-      { role: "inline", source: null, index: 1 },
-    ];
-  }
-
-  const cover = images.find((image) => image.role === "cover") ?? images[0]!;
-  const rest = images
-    .filter((image) => image.url !== cover.url)
-    .sort((left, right) => (left.paragraphIndex ?? 99) - (right.paragraphIndex ?? 99));
-  const ordered = [cover, ...rest].slice(0, Math.max(1, Math.min(max, images.length)));
-  return ordered.map((source, index) => ({
-    role: index === 0 ? "cover" : "inline",
-    source,
-    index,
-  }));
-}
-
-function buildRewritePrompt(
-  story: NewsStory,
-  scrape: ScrapedArticle,
-  basis: "full-article" | "summary",
-): string {
+function buildRewritePrompt(input: {
+  story: NewsStory;
+  scrape: ScrapedArticle;
+  basis: "full-article" | "summary";
+  newspaper: NewspaperId;
+  language: "en" | "es";
+  suggestedColumnist: { name: string; beat: string };
+}): string {
+  const { story, scrape, basis, newspaper, language, suggestedColumnist } = input;
   const body =
     scrape.sections
       .map((section) => [section.heading, ...section.paragraphs].filter(Boolean).join("\n\n"))
       .join("\n\n")
       .trim() || scrape.text;
-  const wordTarget = basis === "full-article" ? "650-900" : "320-480";
+  const wordTarget = basis === "full-article" ? "450-750" : "250-380";
+  const roster = COLUMNISTS.map((c) => `- ${c.name} (${c.beat})`).join("\n");
+
+  const languageRule =
+    language === "es"
+      ? [
+          "MANDATORY LANGUAGE RULE (SPANISH NEWSPAPER):",
+          "- Write the ENTIRE output (heading, subHeading, and every paragraph in paragraphs) 100% in natural, clear, fluent SPANISH tailored for Spanish-speaking inmates in U.S. prisons.",
+          "- Even if the source article is in English, translate and adapt all reporting accurately into Spanish. Never mix English paragraphs into the output.",
+        ].join("\n")
+      : "LANGUAGE: Write in clear, accessible American English suitable for U.S. prison newspaper readers.";
+
   return [
-    "You are a senior international news editor writing for a premium digital magazine.",
-    "Rewrite the source material below as a fresh, engaging, copyright-safe editorial article.",
+    `You are the senior editorial columnist desk for a U.S. inmate print newspaper (${newspaper.toUpperCase()} Edition).`,
+    "Rewrite the verified source article below as an original, uplifting, informative, copyright-safe print column.",
+    "",
+    languageRule,
     "",
     "NON-NEGOTIABLE EDITORIAL RULES:",
-    "- Preserve 100% of the verified facts. Never invent a name, number, quote, motive, date or causal claim.",
-    "- Attribute claims to the original reporting where the source does: keep phrasing such as 'according to Reuters' or 'police said'.",
-    "- Do not imply independent reporting, eyewitness access or an interview that did not happen.",
-    "- Do not add opinion presented as fact. Analysis must be clearly grounded in the source.",
-    "- Do not copy long passages. The result must be an original editorial rewrite, not a paraphrase chain.",
-    "- No markdown, no bullets, no hashtags, no emoji, no byline inside a paragraph.",
+    "- Preserve 100% of verified facts. Never invent names, numbers, dates, quotes, or legal outcomes.",
+    "- Attribute facts cleanly to the original outlet where appropriate (e.g., 'according to NBC News' / 'según NBC News').",
+    "- Respect inmate content sensitivity: constructive, informative, grounded, respectful, and evergreen.",
+    "- Keep prose clean: NO markdown headings, NO bullets, NO hashtags, NO emojis, NO URLs inside paragraphs, NO bylines inside paragraphs.",
+    "",
+    "STRICT COLUMNIST RULE:",
+    `- Recommended columnist for this story: "${suggestedColumnist.name}" (${suggestedColumnist.beat}).`,
+    "- You MUST pick `columnistName` strictly from the approved roster below (or return the recommended columnist). NEVER invent any other columnist name:",
+    roster,
     "",
     `SOURCE OUTLET: ${story.sourceName}`,
+    `CATEGORY: ${story.category}`,
     `ORIGINAL HEADLINE: ${scrape.title || story.headline}`,
     ...(scrape.publishedAt ? [`PUBLISHED: ${scrape.publishedAt}`] : []),
-    `SOURCE BADGE: ${story.verification.badge}`,
-    `EVIDENCE BASIS: ${basis === "full-article" ? "full publisher article" : "publisher did not expose full text; verified summary only"}`,
+    `EVIDENCE BASIS: ${basis === "full-article" ? "full publisher article" : "verified summary only"}`,
     "",
     "SOURCE MATERIAL:",
     body.slice(0, 22_000),
     "",
-    "Return JSON only:",
+    "Return JSON only matching:",
     "{",
-    `  "headline": "fresh, accurate, <= 120 characters",`,
-    `  "dek": "one-sentence standfirst, <= 240 characters",`,
-    `  "sections": [`,
-    `    { "heading": "short section heading", "paragraphs": ["paragraph", "paragraph"] }`,
-    "  ]",
+    '  "columnistName": "exact name from approved roster",',
+    '  "heading": "fresh, engaging heading <= 120 chars",',
+    '  "subHeading": "one-sentence sub heading <= 220 chars",',
+    '  "paragraphs": ["paragraph 1", "paragraph 2", "..."]',
     "}",
     "",
-    `Write ${wordTarget} words across 3-6 sections and 7-14 concise paragraphs.`,
-    "The first section must lead with the most consequential verified development.",
-    "Keep every paragraph self-contained and factually traceable to the source material.",
+    `Write ${wordTarget} words across 4-8 crisp, readable paragraphs.`,
   ].join("\n");
 }
 
-const MAX_KEY_IMAGES = 3;
+const SPANISH_STOPWORDS_RE =
+  /\b(el|la|los|las|un|una|unos|unas|de|del|en|que|y|con|por|para|se|su|sus|al|es|son|como|más|sobre|según|entre|pero|también|estados|unidos|esta|este|desde|hacia|durante|fueron|puede|pueden|además|familias|personas|programa|programas|noticias)\b/gi;
+const ENGLISH_STOPWORDS_RE =
+  /\b(the|and|for|with|from|that|this|which|their|would|could|should|into|after|before|according|have|been|were|was|are|is|about|while|more|over|between|through)\b/gi;
+const SPANISH_ACCENTS_RE = /[áéíóúüñ¿¡]/gi;
 
-type RenderedImage = {
-  image: RevampImage;
-  prompt: string;
-};
+export function isSpanishRevamp(payload: Pick<RewritePayload, "heading" | "subHeading" | "paragraphs">): boolean {
+  const headText = `${payload.heading} ${payload.subHeading}`;
+  const bodyText = payload.paragraphs.join(" ");
+  const headEs = (headText.match(SPANISH_STOPWORDS_RE)?.length ?? 0) + (headText.match(SPANISH_ACCENTS_RE)?.length ?? 0);
+  const headEn = headText.match(ENGLISH_STOPWORDS_RE)?.length ?? 0;
+  const bodyEs = (bodyText.match(SPANISH_STOPWORDS_RE)?.length ?? 0) + (bodyText.match(SPANISH_ACCENTS_RE)?.length ?? 0);
+  const bodyEn = bodyText.match(ENGLISH_STOPWORDS_RE)?.length ?? 0;
 
-type VisualPlan = {
-  selection: SelectedSource;
-  reference: EditorialImage | null;
-  context: string;
-};
-
-async function loadReferences(
-  selected: SelectedSource[],
-  referer: string,
-  signal?: AbortSignal,
-): Promise<{ references: (EditorialImage | null)[]; errors: string[] }> {
-  const settled = await Promise.allSettled(
-    selected.map((selection) =>
-      selection.source
-        ? fetchEditorialImage(selection.source.url, {
-            referer,
-            ...(signal ? { signal } : {}),
-          })
-        : Promise.resolve(null),
-    ),
-  );
-  const references: (EditorialImage | null)[] = [];
-  const errors: string[] = [];
-
-  settled.forEach((outcome, index) => {
-    if (outcome.status === "rejected") {
-      references.push(null);
-      errors.push(
-        `Original visual ${index + 1} could not be used; its scene was rebuilt from verified article facts.`,
-      );
-      return;
-    }
-    references.push(outcome.value);
-  });
-
-  return { references, errors };
+  return bodyEs >= 10 && bodyEs > bodyEn * 1.4 && headEs >= headEn;
 }
 
-async function renderVisuals(
-  plans: VisualPlan[],
-  input: RevampInput,
-): Promise<{ rendered: RenderedImage[]; errors: string[]; notes: string[] }> {
-  const requests: EditorialVisualRequest[] = plans.map(({ selection, reference, context }) => ({
-    role: selection.role,
-    index: selection.index,
-    reference,
-    storyId: input.story.id,
-    storyHeadline: input.story.headline,
-    storySummary: input.story.summary,
-    ...(selection.source?.alt ? { alt: selection.source.alt } : {}),
-    ...(selection.source?.caption ? { caption: selection.source.caption } : {}),
-    context,
-  }));
-
-  safeStage(input.onStage, {
-    stage: "render",
-    label: `Rebuilding ${requests.length} visual${requests.length === 1 ? "" : "s"} from the original references and verified reporting…`,
-    total: requests.length,
-    completed: 0,
-  });
-
-  const outcome = await generateEditorialVisuals(requests, {
-    concurrency: 3,
-    ...(input.signal ? { signal: input.signal } : {}),
-  });
-  ensureNotAborted(input.signal);
-
-  const rendered: RenderedImage[] = [];
-  const errors: string[] = [];
-
-  for (let index = 0; index < requests.length; index += 1) {
-    const output: EditorialVisualOutput | null = outcome.outputs[index] ?? null;
-    const plan = plans[index];
-    if (!plan) continue;
-    const { selection } = plan;
-    if (!output) {
-      errors.push(`Visual ${index + 1} could not be rendered; the article kept the rest of its visuals.`);
-      continue;
-    }
-
-    const source = selection.source;
-    const fallbackAlt = `${selection.role === "cover" ? "Revamped cover" : "Generated editorial visual"} for ${input.story.headline}`;
-    const alt = source?.alt || output.scene?.subjects || fallbackAlt;
-    try {
-      const asset = await saveNewsAsset(output.bytes, output.mime, {
-        role: selection.role,
-        storyId: input.story.id,
-        prompt: output.prompt,
-        label: `${input.story.headline.slice(0, 90)} — ${selection.role}`,
-        alt,
-      });
-      rendered.push({
-        prompt: output.prompt,
-        image: {
-          id: asset.id,
-          url: asset.url,
-          role: selection.role,
-          index: selection.index,
-          alt,
-          caption: source?.caption || source?.alt || undefined,
-          prompt: output.prompt,
-          mode: output.mode,
-          ...(source
-            ? {
-                original: {
-                  url: source.url,
-                  ...(source.alt ? { alt: source.alt } : {}),
-                  ...(source.context ? { context: source.context } : {}),
-                },
-              }
-            : {}),
-          ...(output.scene ? { scene: output.scene } : {}),
-        },
-      });
-    } catch {
-      errors.push(`Visual ${index + 1} was generated but could not be saved.`);
-    }
-  }
-
-  if (rendered.length === 0) {
-    // Visual failure must never discard a successful editorial rewrite. The
-    // caller persists this article with `cover: null` and an honest note.
-    const reasons = outcome.failures.map((failure) => failure.message).filter(Boolean);
-    const quota = reasons.length > 0 && reasons.every((reason) => /quota|exhaust|rate limit|unavailable/i.test(reason));
-    const auth = reasons.length > 0 && reasons.every((reason) => /auth|credential|unauthenticated/i.test(reason));
-    const kind = quota ? "quota" : auth ? "auth" : "error";
-    errors.push(
-      quota
-        ? "Every configured image key and account is out of quota. The rewritten article was saved without new visuals — retry after the allocation resets."
-        : auth
-          ? "The image providers rejected their credentials. The rewritten article was saved without new visuals."
-          : "No new visual could be generated. The rewritten article was saved without new visuals.",
-    );
-    console.warn("news.revamp.visuals.degraded", {
-      story: input.story.id,
-      requested: requests.length,
-      rendered: 0,
-      kind,
-    });
-  }
-
-  return { rendered, errors, notes: outcome.notes };
+function buildSpanishTranslationPrompt(
+  draft: RewritePayload,
+  columnistName: string,
+  story: NewsStory,
+): string {
+  return [
+    "CRITICAL SPANISH-LANGUAGE ENFORCEMENT:",
+    "The previous draft leaked English text. This revamp belongs strictly in SPANISH NEWSPAPER.",
+    "Translate and naturally adapt EVERY field (`heading`, `subHeading`, and ALL items in `paragraphs`) into 100% fluent, neutral U.S. Spanish for Spanish-speaking inmates.",
+    "Preserve every fact, number, date, and attribution accurately. Keep `columnistName` strictly equal to `" +
+      columnistName +
+      "`.",
+    `Original outlet: ${story.sourceName}`,
+    "",
+    "DRAFT TO CONVERT TO 100% SPANISH:",
+    JSON.stringify(draft),
+    "",
+    "Return JSON only matching: { columnistName, heading, subHeading, paragraphs }.",
+  ].join("\n");
 }
 
-function contentBlocks(sections: RewriteSection[]): { blocks: RevampBlock[]; paragraphCount: number } {
-  const blocks: RevampBlock[] = [];
-  let paragraphCount = 0;
-  for (const section of sections) {
-    if (section.heading) blocks.push({ type: "heading", text: section.heading });
-    for (const paragraph of section.paragraphs) {
-      blocks.push({ type: "paragraph", text: paragraph });
-      paragraphCount += 1;
-    }
-  }
-  return { blocks, paragraphCount };
-}
-
-function insertInlineImages(
-  content: RevampBlock[],
-  paragraphCount: number,
-  images: RevampImage[],
-): RevampBlock[] {
-  if (images.length === 0) return content;
-  if (paragraphCount === 0) {
-    return [
-      ...content,
-      ...images.map((image) => ({
-        type: "image" as const,
-        imageId: image.id,
-        afterParagraph: 0,
-        ...(image.caption ? { caption: image.caption } : {}),
-      })),
-    ];
-  }
-
-  const placements = new Map<number, RevampImage[]>();
-  images.forEach((image, index) => {
-    const after = Math.min(
-      paragraphCount - 1,
-      Math.max(0, Math.floor(((index + 1) * paragraphCount) / (images.length + 1)) - 1),
-    );
-    const bucket = placements.get(after) ?? [];
-    bucket.push(image);
-    placements.set(after, bucket);
-  });
-
-  const result: RevampBlock[] = [];
-  let paragraphIndex = -1;
-  for (const block of content) {
-    result.push(block);
-    if (block.type !== "paragraph") continue;
-    paragraphIndex += 1;
-    for (const image of placements.get(paragraphIndex) ?? []) {
-      result.push({
-        type: "image",
-        imageId: image.id,
-        afterParagraph: paragraphIndex,
-        ...(image.caption ? { caption: image.caption } : {}),
-      });
-    }
-  }
-  return result;
+function cleanImageCredit(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || /news\.google\.com/i.test(trimmed)) return fallback;
+  return trimmed;
 }
 
 export async function revampNewsStory(input: RevampInput): Promise<RevampArticle> {
   const { chat, story, signal } = input;
   ensureNotAborted(signal);
 
+  const newspaper = normalizeNewspaperId(input.newspaper ?? story.newspaper ?? chat.newspaper);
+  const language: "en" | "es" =
+    newspaper === "spanish" || story.region.toLowerCase().startsWith("es") ? "es" : "en";
+
   safeStage(input.onStage, {
     stage: "scrape",
-    label: "Pulling the verified article and its original visual set…",
+    label: "Scraping original article text and image source metadata…",
   });
   const { article: scrape, basis } = await scrapeWithFallback(story, signal);
   ensureNotAborted(signal);
 
   safeStage(input.onStage, {
     stage: "scrape",
-    label: basis === "full-article" ? "Article extracted" : "Verified summary extracted",
-    detail:
-      basis === "full-article"
-        ? `${scrape.wordCount.toLocaleString()} words · ${scrape.images.length} original visual${scrape.images.length === 1 ? "" : "s"}`
-        : "The publisher did not expose full text; the verified summary is the evidence basis.",
+    label: basis === "full-article" ? "Full article extracted" : "Verified summary extracted",
+    detail: `${scrape.wordCount.toLocaleString()} words · Source: ${scrape.siteName || story.sourceName}`,
   });
 
-  const selected = selectSources(scrape, story, Math.min(newsMaxImages(), MAX_KEY_IMAGES));
-  const context = scrape.excerpt || story.summary;
+  const suggestedColumnist = columnistForCategory(
+    story.category,
+    `${story.headline} ${scrape.title} ${story.summary}${newspaper === "sports" && story.category === "custom" ? " sports athlete" : ""}`,
+  );
 
   safeStage(input.onStage, {
     stage: "rewrite",
-    label: "Rewriting the headline and full article with Gemini…",
-  });
-  safeStage(input.onStage, {
-    stage: "vision",
-    label: "Loading each original visual as the composition reference…",
-    total: selected.length,
+    label:
+      language === "es"
+        ? `Writing Spanish revamp as ${suggestedColumnist.name}…`
+        : `Writing editorial revamp as ${suggestedColumnist.name}…`,
   });
 
-  const articleId = `revamp_${randomUUID()}`;
-  const createdAt = new Date().toISOString();
-  const fetchErrors: string[] = [];
+  const system =
+    "You are a senior prison-newspaper editor. Accuracy and sensitivity outrank everything. " +
+    "Only use verified facts from the supplied material and strictly pick a columnist from the provided list.";
+  const prompt = buildRewritePrompt({
+    story,
+    scrape,
+    basis,
+    newspaper,
+    language,
+    suggestedColumnist,
+  });
 
-  // Visuals and the editorial rewrite start together. Each original image is
-  // fetched once and reused as the direct reference for the edit; the vision
-  // description path is only entered when that reference cannot be used.
-  const visualsPromise = (async () => {
-    const { references, errors: referenceErrors } = await loadReferences(selected, story.sourceUrl, signal);
-    fetchErrors.push(...referenceErrors);
-    ensureNotAborted(signal);
-
-    const plans: VisualPlan[] = selected.map((selection, index) => ({
-      selection,
-      reference: references[index] ?? null,
-      context: selection.source?.context || selection.source?.caption || context || story.summary,
-    }));
-
-    safeStage(input.onStage, {
-      stage: "vision",
-      label: references.some(Boolean)
-        ? "Original visuals locked as the composition reference"
-        : "Building an objective scene brief from the verified reporting",
-      detail: `${plans.length} scene-faithful 16:9 visual${plans.length === 1 ? "" : "s"} queued`,
-      total: plans.length,
-      completed: plans.length,
-    });
-
-    return renderVisuals(plans, input);
-  })().then(
-    (value) => ({ ok: true as const, value }),
-    (error) => ({ ok: false as const, error }),
-  );
-
-  const rewritePromise = geminiClient
-    .json<RewritePayload>({
-      name: "news editorial rewrite",
-      system:
-        "You are a rigorous, elegant newsroom editor. Accuracy outranks style. " +
-        "You rewrite only from supplied verified material and never invent facts, quotes or access.",
-      prompt: buildRewritePrompt(story, scrape, basis),
-      schema: REWRITE_SCHEMA,
-      temperature: 0.55,
-      maxOutputTokens: 6000,
-      parse: normalizeRewrite,
-      diagnose: (raw) => {
-        if (!isRecord(raw)) return "Expected a JSON object.";
-        if (typeof raw.headline !== "string") return "headline must be a string.";
-        if (typeof raw.dek !== "string") return "dek must be a string.";
-        if (!Array.isArray(raw.sections)) return "sections must be an array.";
-        return "The payload did not contain 140+ words of clean paragraphs across at least one section.";
-      },
-    })
-    .then((rewrite) => {
-      const { blocks, paragraphCount } = contentBlocks(rewrite.value.sections);
-      const wordCount = blocks.reduce(
-        (count, block) => count + (block.type === "image" ? 0 : block.text.split(/\s+/).filter(Boolean).length),
-        0,
-      );
-      const preview: RevampArticlePreview = {
-        id: articleId,
-        storyId: story.id,
-        headline: rewrite.value.headline,
-        dek: rewrite.value.dek,
-        byline: `Adapted from ${story.sourceName} reporting`,
-        originalHeadline: scrape.title || story.headline,
-        sourceUrl: story.sourceUrl,
-        sourceName: story.sourceName,
-        category: story.category,
-        region: story.region,
-        blocks,
-        images: [],
-        wordCount,
-        createdAt,
-        model: rewrite.model,
-        basis,
-        imageErrors: [...fetchErrors],
-      };
-
-      safeStage(input.onStage, {
-        stage: "rewrite",
-        label: "Editorial rewrite complete",
-        detail: `${wordCount} words · ${rewrite.value.sections.length} sections`,
-      });
-      try {
-        input.onPreview?.(preview);
-      } catch {
-        // Preview frames are best-effort; never fail the generation for a closed stream.
-      }
-      return { blocks, paragraphCount, preview };
-    });
-
-  const [text, visualOutcome] = await Promise.all([rewritePromise, visualsPromise]);
-  if (!visualOutcome.ok) {
-    // Caller cancellation still aborts the revamp. Any other visual-pipeline
-    // failure is degraded to a text-only article instead of discarding it.
-    if (signal?.aborted) throw visualOutcome.error;
-    console.warn("news.revamp.visuals.degraded", {
-      story: story.id,
-      requested: selected.length,
-      rendered: 0,
-      kind: "error",
-    });
-  }
-  ensureNotAborted(signal);
-
-  const { blocks: content, paragraphCount, preview } = text;
-  const visuals = visualOutcome.ok
-    ? visualOutcome.value
-    : {
-        rendered: [] as RenderedImage[],
-        errors: ["The visual pipeline failed before rendering. The rewritten article was saved without new visuals."],
-        notes: [] as string[],
-      };
-  const { rendered, errors, notes } = visuals;
-
-  const cover = rendered.find((item) => item.image.role === "cover")?.image ?? rendered[0]?.image ?? null;
-  const inlineImages = cover
-    ? rendered.map((item) => item.image).filter((image) => image.id !== cover.id)
-    : [];
-  const blocks = insertInlineImages(content, paragraphCount, inlineImages);
-  const allImages = rendered.map((item) => item.image);
-
-  const article: RevampArticle = {
-    ...preview,
-    blocks,
-    cover,
-    images: allImages,
-    imageErrors: [...new Set([...fetchErrors, ...notes, ...errors])].slice(0, 8),
+  const diagnosePayload = (raw: unknown) => {
+    if (!isRecord(raw)) return "Expected a JSON object.";
+    if (typeof raw.heading !== "string") return "heading must be a string.";
+    if (typeof raw.subHeading !== "string") return "subHeading must be a string.";
+    if (!Array.isArray(raw.paragraphs)) return "paragraphs must be a non-empty array of strings.";
+    return "The payload needed at least 110 words across clean paragraphs.";
   };
 
+  let rewriteResult = await generateNewsJson<RewritePayload>({
+    name: "news editorial revamp",
+    system,
+    prompt,
+    schema: REWRITE_SCHEMA,
+    temperature: 0.45,
+    maxOutputTokens: 5000,
+    parse: normalizeRewrite,
+    diagnose: diagnosePayload,
+    signal,
+    ...(input.deps?.client ? { client: input.deps.client } : {}),
+    ...(input.deps?.allowCloudflareFallback !== undefined
+      ? { allowCloudflareFallback: input.deps.allowCloudflareFallback }
+      : {}),
+  });
+
+  ensureNotAborted(signal);
+
+  if (language === "es" && !isSpanishRevamp(rewriteResult.value)) {
+    const targetCol =
+      (rewriteResult.value.columnistName ? findColumnistByName(rewriteResult.value.columnistName) : undefined) ??
+      suggestedColumnist;
+    safeStage(input.onStage, {
+      stage: "rewrite",
+      label: `Enforcing 100% Spanish edition as ${targetCol.name}…`,
+    });
+    rewriteResult = await generateNewsJson<RewritePayload>({
+      name: "news spanish revamp enforcement",
+      system:
+        "You are a senior U.S. Spanish-language newspaper editor. Translate and adapt every field strictly into natural Spanish with zero English sentences left behind.",
+      prompt: buildSpanishTranslationPrompt(rewriteResult.value, targetCol.name, story),
+      schema: REWRITE_SCHEMA,
+      temperature: 0.2,
+      maxOutputTokens: 5000,
+      parse: normalizeRewrite,
+      diagnose: diagnosePayload,
+      signal,
+      ...(input.deps?.client ? { client: input.deps.client } : {}),
+      ...(input.deps?.allowCloudflareFallback !== undefined
+        ? { allowCloudflareFallback: input.deps.allowCloudflareFallback }
+        : {}),
+    });
+    ensureNotAborted(signal);
+    if (!isSpanishRevamp(rewriteResult.value)) {
+      throw new BrandingError(
+        "error",
+        "The Spanish Newspaper revamp returned non-Spanish text. Please retry.",
+        502,
+      );
+    }
+  }
+
+  const chosenColumnist =
+    (rewriteResult.value.columnistName ? findColumnistByName(rewriteResult.value.columnistName) : undefined) ??
+    suggestedColumnist;
+
+  const paragraphs = rewriteResult.value.paragraphs;
+  const description = paragraphs.join("\n\n");
+  const wordCount = description.split(/\s+/).filter(Boolean).length;
+
+  const imageUrl = scrape.coverImage?.url ?? story.imageUrl ?? null;
+  const fallbackCredit =
+    scrape.siteName && !/news\.google\.com/i.test(scrape.siteName) ? scrape.siteName : story.sourceName;
+  const imageCredit = cleanImageCredit(scrape.imageCredit || story.imageSourceCredit || undefined, fallbackCredit);
+  const caption = scrape.coverImage?.caption || scrape.coverImage?.alt || undefined;
+
+  const article: RevampArticle = {
+    id: `revamp_${randomUUID()}`,
+    storyId: story.id,
+    newspaper,
+    category: story.category,
+    region: story.region,
+    language,
+    columnistName: chosenColumnist.name,
+    columnistBeat: chosenColumnist.beat,
+    heading: rewriteResult.value.heading,
+    subHeading: rewriteResult.value.subHeading,
+    description,
+    paragraphs,
+    imageSource: {
+      url: imageUrl,
+      credit: imageCredit,
+      ...(caption ? { caption } : {}),
+      pageUrl: scrape.url || story.sourceUrl,
+    },
+    originalHeadline: scrape.title || story.headline,
+    sourceUrl: story.sourceUrl,
+    sourceName: story.sourceName,
+    wordCount,
+    createdAt: new Date().toISOString(),
+    model: rewriteResult.model,
+    basis,
+  };
+
+  safeStage(input.onStage, {
+    stage: "rewrite",
+    label: "Editorial revamp complete",
+    detail: `${wordCount} words · By ${article.columnistName}`,
+  });
+
   try {
-    const inlineCount = cover ? Math.max(0, allImages.length - 1) : 0;
-    const visualSummary = !cover
-      ? "No new visuals were generated; the rewritten article is ready."
-      : inlineCount === 0
-        ? "The new cover is in the studio."
-        : `The cover and ${inlineCount} inline visual${inlineCount === 1 ? "" : "s"} are in the studio.`;
+    input.onPreview?.(article);
+  } catch {
+    // Best-effort preview.
+  }
+
+  try {
     const message: NewsChatMessage = {
       id: newNewsMessageId(),
       role: "assistant",
-      content: `Revamp ready: “${article.headline}”. ${visualSummary}`,
+      content: `Revamp ready by ${article.columnistName}: “${article.heading}”.`,
       at: new Date().toISOString(),
       kind: "revamp",
       revampTarget: { storyId: story.id, rank: story.rank, headline: story.headline },
     };
     await mutateNewsChat(chat.id, (current) => ({
       ...current,
-      revamps: [article, ...current.revamps.filter((item) => item.id !== article.id)].slice(0, 6),
+      revamps: [article, ...current.revamps.filter((item) => item.id !== article.id)].slice(0, 12),
       messages: [...current.messages, message].slice(-120),
     }));
   } catch {
-    // The article is complete and downloadable even if persistence fails.
     console.warn("news.revamp.persist.failed", { story: story.id });
   }
 

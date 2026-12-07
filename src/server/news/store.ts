@@ -1,9 +1,5 @@
 /**
- * Atomic persistence for News Revamp Agent sessions.
- *
- * Mirrors studioChat/store.ts exactly: an in-process write chain, a single
- * flight disk load, and temp-file → rename writes so a crash can never leave a
- * half-written chats.json. Only server-generated ids are used as keys.
+ * Atomic persistence for Newsroom & Revamp sessions.
  */
 
 import { randomUUID } from "node:crypto";
@@ -15,26 +11,25 @@ import type {
   NewsChatSummary,
   NewsResearchRun,
   NewsRevampTarget,
+  NewspaperId,
   RevampArticle,
 } from "@/lib/news/types";
 import { newsDataDir } from "./config";
 import {
   isRecord,
+  normalizeNewspaperId,
   normalizeRevampArticle,
   normalizeRun,
   normalizeStories,
-  normalizeStory,
 } from "./normalize";
 
 const MAX_CHATS = 20;
 const MAX_MESSAGES = 120;
 const MAX_RUNS = 24;
-const MAX_REVAMPS = 6;
+const MAX_REVAMPS = 12;
 const CHAT_ID = /^news_[A-Za-z0-9_-]{1,64}$/;
 const MESSAGE_ID = /^msg_[A-Za-z0-9_-]{1,80}$/;
 const RUN_ID = /^run_[A-Za-z0-9_-]{1,80}$/;
-
-type ChatFile = { schema: 1; chats: NewsChatSession[] };
 
 let cache: NewsChatSession[] | null = null;
 let loadInFlight: Promise<NewsChatSession[]> | null = null;
@@ -88,7 +83,7 @@ function normalizeTarget(value: unknown): NewsRevampTarget | undefined {
   const storyId = text(value.storyId, 80);
   const rank = Number(value.rank);
   const headline = text(value.headline, 400);
-  if (!/^story_[A-Za-z0-9_-]{6,64}$/.test(storyId) || !Number.isInteger(rank) || rank < 1 || rank > 10) {
+  if (!/^story_[A-Za-z0-9_-]{6,64}$/.test(storyId) || !Number.isInteger(rank) || rank < 1 || rank > 25) {
     return undefined;
   }
   return { storyId, rank, headline };
@@ -151,12 +146,13 @@ function normalizeChat(value: unknown): NewsChatSession | null {
   return {
     id,
     title: text(value.title, 90).trim() || "News research",
+    newspaper: normalizeNewspaperId(value.newspaper),
     messages,
     runs,
     latestStories: fallbackStories,
     revamps: normalizeRevamps(value.revamps),
-    category: text(value.category, 60) || "global",
-    region: text(value.region, 20) || "wt-wt",
+    category: text(value.category, 60) || "inmate-news",
+    region: text(value.region, 20) || "us-en",
     ...(topic ? { topic } : {}),
     ...(subQueries.length ? { subQueries } : {}),
     ...(seenStoryUrls.length ? { seenStoryUrls } : {}),
@@ -223,11 +219,16 @@ async function atomicWrite(chats: NewsChatSession[]): Promise<void> {
   }
 }
 
-export function createNewsChat(category = "global", region = "wt-wt"): NewsChatSession {
+export function createNewsChat(
+  category = "inmate-news",
+  region = "us-en",
+  newspaper: NewspaperId = "global",
+): NewsChatSession {
   const at = new Date().toISOString();
   return {
     id: newNewsChatId(),
     title: "New research",
+    newspaper,
     messages: [],
     runs: [],
     latestStories: [],
@@ -250,6 +251,7 @@ export async function listNewsChats(): Promise<NewsChatSummary[]> {
     .map((chat) => ({
       id: chat.id,
       title: chat.title,
+      newspaper: chat.newspaper,
       messageCount: chat.messages.length,
       storyCount: chat.latestStories.length,
       updatedAt: chat.updatedAt,
@@ -262,13 +264,6 @@ export async function getNewsChat(id: string): Promise<NewsChatSession | null> {
   return chats.find((chat) => chat.id === id) ?? null;
 }
 
-/**
- * Re-read one session straight from disk, bypassing the process cache.
- *
- * A long-lived worker can serve a cached session that predates a save made by
- * another worker. Routes call this when a requested story or session is
- * missing from the cached copy, before rejecting the request.
- */
 export async function reloadNewsChat(id: string): Promise<NewsChatSession | null> {
   if (!safeNewsChatId(id)) return null;
   let found: NewsChatSession | null = null;
@@ -303,15 +298,14 @@ export async function saveNewsChat(input: NewsChatSession): Promise<NewsChatSess
   return normalized;
 }
 
-export async function createAndSaveNewsChat(category = "global", region = "wt-wt"): Promise<NewsChatSession | null> {
-  return saveNewsChat(createNewsChat(category, region));
+export async function createAndSaveNewsChat(
+  category = "inmate-news",
+  region = "us-en",
+  newspaper: NewspaperId = "global",
+): Promise<NewsChatSession | null> {
+  return saveNewsChat(createNewsChat(category, region, newspaper));
 }
 
-/**
- * Read-modify-write inside the write chain. The latest typed session is loaded
- * immediately before the updater runs, so a long research/revamp request cannot
- * clobber a message saved by another tab.
- */
 export async function mutateNewsChat(
   id: string,
   updater: (current: NewsChatSession) => NewsChatSession | null,
@@ -359,7 +353,6 @@ function rebuildSeenUrls(messages: readonly NewsChatMessage[]): string[] {
   return out.slice(0, 500);
 }
 
-/** ChatGPT-style re-send: drop the chosen user message and everything after it. */
 export async function truncateNewsChatFrom(id: string, messageId: string): Promise<NewsChatSession | null> {
   if (!safeNewsChatId(id)) return null;
   return mutateNewsChat(id, (current) => {
@@ -400,14 +393,12 @@ export async function addNewsRevamp(id: string, article: RevampArticle): Promise
   }));
 }
 
-/** Rename a session title from the newsroom rail. */
 export async function renameNewsChat(id: string, title: string): Promise<NewsChatSession | null> {
   const clean = text(title, 90).trim();
   if (!clean) return null;
   return mutateNewsChat(id, (current) => ({ ...current, title: clean }));
 }
 
-/** Delete a session from the newsroom rail. */
 export async function deleteNewsChat(id: string): Promise<boolean> {
   if (!safeNewsChatId(id)) return false;
   let removed = false;
@@ -428,7 +419,6 @@ export function newsChatStorageStatus(): { persistent: boolean; chats: number } 
   return { persistent, chats: cache?.length ?? 0 };
 }
 
-/** Test helper only. */
 export function resetNewsChatStore(): void {
   cache = null;
   loadInFlight = null;

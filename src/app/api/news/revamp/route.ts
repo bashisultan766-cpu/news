@@ -1,5 +1,5 @@
 import { getNewsChat, reloadNewsChat } from "@/server/news/store";
-import { normalizeStory } from "@/server/news/normalize";
+import { normalizeNewspaperId, normalizeStory } from "@/server/news/normalize";
 import { findChatStory } from "@/server/news/storyLookup";
 import { revampNewsStory } from "@/server/news/revamp";
 import { newsErrorMessage } from "@/server/news/errors";
@@ -9,23 +9,23 @@ import { isRecord, text } from "@/server/validate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 180;
 
-const REVAMP_BUDGET_MS = 280_000;
+const REVAMP_BUDGET_MS = 150_000;
 const HEARTBEAT_MS = 3_000;
 
 /**
- * POST /api/news/revamp — Server-Sent Events.
+ * POST /api/news/revamp — Server-Sent Events (text-only Columnist Revamp).
  *
- * stage  : pipeline progress
- * article: rewritten text preview (images follow)
- * done   : the complete persisted article with generated visuals
- * error  : honest, key-free failure
+ * stage  : scrape | rewrite
+ * article: completed text revamp preview
+ * done   : persisted RevampArticle
+ * error  : key-free failure
  */
 export async function POST(request: Request) {
   const denied = requireMutationAuth(request);
   if (denied) return denied;
-  const guard = rateLimit(`news-revamp:${clientKey(request)}`, 6, 60_000);
+  const guard = rateLimit(`news-revamp:${clientKey(request)}`, 10, 60_000);
   if (!guard.allowed) {
     return Response.json(
       { error: "Too many revamps at once. Wait a moment." },
@@ -59,12 +59,10 @@ export async function POST(request: Request) {
   const rawRank = Number(root.rank ?? root.storyIndex);
   const rank = Number.isFinite(rawRank) ? Math.floor(rawRank) : 1;
   const submittedStory = isRecord(root.story) ? normalizeStory(root.story) : null;
+  const newspaper = root.newspaper ? normalizeNewspaperId(root.newspaper) : chat.newspaper;
 
   let story = findChatStory(chat, { storyId: storyId || undefined, rank });
   if (!story) {
-    // Older research cards stay on screen after latestStories moves on, and a
-    // long-lived worker may hold a session that predates a save made by
-    // another worker. Re-read the persisted chat before rejecting the revamp.
     const persisted = await reloadNewsChat(chatId);
     if (persisted) {
       chat = persisted;
@@ -75,34 +73,12 @@ export async function POST(request: Request) {
   if (!story && submittedStory) {
     if (!storyId || submittedStory.id === storyId) {
       story = submittedStory;
-      console.warn("news.revamp.story.hydrated", {
-        reason: "client-payload",
-        chatId,
-        storyId: story.id,
-      });
-    } else {
-      console.warn("news.revamp.rejected", {
-        reason: "story-mismatch",
-        missing: "matching-story",
-        chatId,
-        storyId,
-      });
     }
   }
 
   if (!story) {
-    console.warn("news.revamp.rejected", {
-      reason: "story-not-found",
-      missing: storyId ? "storyId" : "rank",
-      chatId,
-      storyId: storyId || null,
-      rank,
-      latestStories: chat.latestStories.length,
-      runs: chat.runs.length,
-      messages: chat.messages.length,
-    });
     return Response.json(
-      { error: "That verified story is no longer in this session. Pull the category again and retry." },
+      { error: "That story is no longer in this session. Fetch the category again and retry." },
       { status: 400 },
     );
   }
@@ -135,14 +111,16 @@ export async function POST(request: Request) {
         const article = await revampNewsStory({
           chat,
           story,
+          newspaper,
           signal: abort.signal,
           onStage: (stage) => send("stage", stage),
           onPreview: (preview) => send("article", preview),
         });
         console.info("news.revamp.completed", {
           story: story.id,
-          images: article.images.length,
-          cover: Boolean(article.cover),
+          newspaper: article.newspaper,
+          columnist: article.columnistName,
+          language: article.language,
         });
         send("done", { article });
       } catch (error) {
@@ -164,7 +142,7 @@ export async function POST(request: Request) {
         try {
           controller.close();
         } catch {
-          // already cancelled by the browser
+          // closed by browser
         }
       }
     },

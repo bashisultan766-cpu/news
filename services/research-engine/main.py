@@ -10,10 +10,12 @@ or from the app root:
 
 Endpoints
 ---------
-GET  /health              liveness + optional scraper capability
-GET  /api/news/categories category/region presets
+GET  /health              liveness + scraper/discovery capabilities
+GET  /api/news/categories newspapers, categories & region presets
 POST /api/news/search     progressive live Top-N research
-POST /api/news/scrape     full article + cover/inline image context
+POST /api/news/scrape     full article + image source metadata
+POST /api/research/search branding research web search
+POST /api/research/read   branding research page reader
 """
 
 from __future__ import annotations
@@ -29,16 +31,29 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from agent_reach_bridge import AGENT_REACH_AVAILABLE
 from config import (
     CATEGORY_CONFIG,
+    CUSTOM_CATEGORY,
     DEFAULT_CATEGORY,
+    DEFAULT_NEWSPAPER,
+    NEWSPAPER_CONFIG,
+    PRIORITY_CHANNEL_DOMAINS,
     REGION_PRESETS,
     SERVICE_NAME,
     SERVICE_VERSION,
     category_config,
+    newspaper_config,
 )
 from models import ResearchReadRequest, ResearchSearchRequest, ScrapeRequest, SearchRequest
-from scrape import CRAWL4AI_AVAILABLE, debug_shape, scrape_article
+from scrape import (
+    CRAWL4AI_AVAILABLE,
+    DECODER_AVAILABLE,
+    SCRAPLING_AVAILABLE,
+    TRAFILATURA_AVAILABLE,
+    debug_shape,
+    scrape_article,
+)
 from search import cache_size, run_search
 from web_research import cache_size as research_cache_size
 from web_research import web_read, web_search
@@ -70,7 +85,6 @@ app.add_middleware(
 
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
-    """Attach a request id to every response so logs can be correlated."""
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
     request.state.request_id = request_id
     response = await call_next(request)
@@ -80,7 +94,6 @@ async def request_id_middleware(request: Request, call_next):  # type: ignore[no
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    """Return 400 with a field-level, secret-free diagnostic for the TS bridge."""
     fields = [
         {
             "field": ".".join(str(part) for part in error.get("loc", [])),
@@ -130,6 +143,10 @@ async def health() -> dict[str, Any]:
         "service": SERVICE_NAME,
         "version": SERVICE_VERSION,
         "crawl4ai": CRAWL4AI_AVAILABLE,
+        "scrapling": SCRAPLING_AVAILABLE,
+        "trafilatura": TRAFILATURA_AVAILABLE,
+        "googlenewsdecoder": DECODER_AVAILABLE,
+        "agentReach": AGENT_REACH_AVAILABLE,
         "cacheEntries": cache_size(),
         "researchCacheEntries": research_cache_size(),
         "uptimeSeconds": round(time.monotonic() - STARTED_AT, 1),
@@ -141,6 +158,15 @@ async def health() -> dict[str, Any]:
 @app.get("/api/news/categories")
 async def categories() -> dict[str, Any]:
     return {
+        "newspapers": [
+            {
+                "id": paper_id,
+                "label": config["label"],
+                "region": config["region"],
+                "language": config["language"],
+            }
+            for paper_id, config in NEWSPAPER_CONFIG.items()
+        ],
         "categories": [
             {
                 "id": category_id,
@@ -149,11 +175,14 @@ async def categories() -> dict[str, Any]:
                 "language": config["language"],
             }
             for category_id, config in CATEGORY_CONFIG.items()
+            if category_id != CUSTOM_CATEGORY
         ],
+        "priorityChannels": sorted(set(PRIORITY_CHANNEL_DOMAINS.values())),
         "regions": [
             {"id": region_id, "label": config["label"], "language": config["language"]}
             for region_id, config in REGION_PRESETS.items()
         ],
+        "defaultNewspaper": DEFAULT_NEWSPAPER,
         "default": DEFAULT_CATEGORY,
     }
 
@@ -163,15 +192,18 @@ async def categories() -> dict[str, Any]:
 async def api_search(payload: SearchRequest) -> dict[str, Any]:
     global LAST_SEARCH_AT
     started = time.monotonic()
+    paper_id, _ = newspaper_config(payload.newspaper)
     category_id, _ = category_config(payload.category)
     logger.info(
-        "search.start category=%s region=%s query=%s",
+        "search.start newspaper=%s category=%s region=%s query=%s",
+        paper_id,
         category_id,
         payload.region or "auto",
         "custom" if payload.query else "category",
     )
     result = await run_search(
         query=payload.query,
+        newspaper=paper_id,
         category=category_id,
         region=payload.region,
         language=payload.language,
@@ -185,7 +217,8 @@ async def api_search(payload: SearchRequest) -> dict[str, Any]:
     result["elapsedMs"] = round((time.monotonic() - started) * 1000)
     LAST_SEARCH_AT = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     logger.info(
-        "search.done category=%s stories=%s elapsed_ms=%s",
+        "search.done newspaper=%s category=%s stories=%s elapsed_ms=%s",
+        paper_id,
         category_id,
         len(result.get("stories") or []),
         result["elapsedMs"],
@@ -213,8 +246,9 @@ async def api_research_search(payload: ResearchSearchRequest) -> dict[str, Any]:
 
 @app.post("/api/research/read")
 @app.post("/research/read", include_in_schema=False)
-async def api_research_read(payload: ResearchReadRequest) -> dict[str, Any]:
+async def api_research_read(request: Request, payload: ResearchReadRequest) -> dict[str, Any]:
     """Read one public page as clean text for competitor/brand analysis."""
+    req_id = getattr(request.state, "request_id", "unknown")
     try:
         return await web_read(payload.url, payload.max_chars, fresh=payload.fresh)
     except ValueError as exc:
@@ -223,20 +257,20 @@ async def api_research_read(payload: ResearchReadRequest) -> dict[str, Any]:
             detail={
                 "code": "invalid-read-request",
                 "message": str(exc)[:300],
-                "requestId": getattr(request.state, "request_id", "unknown"),
+                "requestId": req_id,
                 "url": payload.url[:300],
             },
         ) from exc
     except TimeoutError as exc:
         raise HTTPException(
             status_code=504,
-            detail={"code": "timeout", "message": "The page read timed out.", "requestId": getattr(request.state, "request_id", "unknown")},
+            detail={"code": "timeout", "message": "The page read timed out.", "requestId": req_id},
         ) from exc
     except Exception as exc:
-        logger.warning("research.read.failed type=%s request=%s", type(exc).__name__, getattr(request.state, "request_id", "unknown"))
+        logger.warning("research.read.failed type=%s request=%s", type(exc).__name__, req_id)
         raise HTTPException(
             status_code=502,
-            detail={"code": "crawl-failure", "message": "That page could not be read. Try another source.", "requestId": getattr(request.state, "request_id", "unknown")},
+            detail={"code": "crawl-failure", "message": "That page could not be read. Try another source.", "requestId": req_id},
         ) from exc
 
 
@@ -262,7 +296,7 @@ async def api_scrape(payload: ScrapeRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)[:300]) from exc
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="The article fetch timed out.") from exc
-    except Exception as exc:  # never leak a raw stack or publisher body
+    except Exception as exc:
         logger.warning("scrape.failed host=%s type=%s", (payload.url or "")[:120], type(exc).__name__)
         raise HTTPException(
             status_code=502,

@@ -1,22 +1,6 @@
 "use client";
 
-/** One-click downloads and clipboard helpers (never gate an export). */
-
-export async function downloadImage(url: string, baseName: string): Promise<void> {
-  const response = await fetch(url, { cache: "force-cache" });
-  if (!response.ok) throw new Error("That visual could not be downloaded.");
-  const blob = await response.blob();
-  const extension =
-    blob.type === "image/jpeg" ? "jpg" : blob.type === "image/webp" ? "webp" : blob.type === "image/png" ? "png" : "img";
-  const href = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = href;
-  anchor.download = `${baseName.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 90) || "news-revamp"}.${extension}`;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(href), 2_000);
-}
+/** One-click text and clipboard helpers (never gate an export). */
 
 export function downloadText(filename: string, value: string, type = "text/plain"): void {
   const url = URL.createObjectURL(new Blob([value], { type }));

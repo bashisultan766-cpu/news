@@ -1,122 +1,112 @@
 import { describe, expect, it } from "vitest";
-import { normalizeRevampArticle, normalizeRevampImage, normalizeStory } from "../normalize";
-
-describe("normalizeRevampImage", () => {
-  it("accepts same-origin generated asset paths", () => {
-    const image = normalizeRevampImage({
-      id: "asset_1f8f67f4-5848-4562-ab30-115816ea8734",
-      url: "/api/news/assets/asset_1f8f67f4-5848-4562-ab30-115816ea8734",
-      role: "cover",
-      index: 0,
-      alt: "Generated cover",
-      prompt: "A rights-safe editorial scene.",
-    });
-    expect(image).not.toBeNull();
-    expect(image?.url).toBe("/api/news/assets/asset_1f8f67f4-5848-4562-ab30-115816ea8734");
-    expect(image?.mode).toBe("vision_fallback");
-  });
-
-  it("keeps a reference-edit mode and objective scene evidence", () => {
-    const image = normalizeRevampImage({
-      id: "asset_1f8f67f4-5848-4562-ab30-115816ea8734",
-      url: "/api/news/assets/asset_1f8f67f4-5848-4562-ab30-115816ea8734",
-      role: "cover",
-      index: 0,
-      alt: "Players contesting a ball",
-      prompt: "A composition-locked reference edit.",
-      mode: "reference_edit",
-      original: { url: "https://www.reuters.com/photo.jpg" },
-      scene: {
-        scene: "Two players contest a loose ball on a wet pitch under floodlights.",
-        cameraFraming: "Eye-level telephoto",
-        setting: "Floodlit pitch",
-        lighting: "Cool floodlights",
-        subjects: "Two players",
-        action: "Contesting a ball",
-        wardrobe: "Red and white kits",
-        weather: "Light rain",
-        crowd: "Packed stand",
-        palette: ["red", "white", "green"],
-      },
-    });
-    expect(image?.mode).toBe("reference_edit");
-    expect(image?.scene?.cameraFraming).toBe("Eye-level telephoto");
-    expect(image?.scene?.palette).toEqual(["red", "white", "green"]);
-  });
-
-  it("rejects paths outside the news asset namespace", () => {
-    expect(
-      normalizeRevampImage({
-        id: "asset_1f8f67f4-5848-4562-ab30-115816ea8734",
-        url: "/api/branding/assets/asset_1f8f67f4-5848-4562-ab30-115816ea8734",
-        role: "cover",
-        index: 0,
-        alt: "",
-        prompt: "",
-      }),
-    ).toBeNull();
-  });
-});
+import { COLUMNISTS } from "@/lib/news/catalog";
+import { normalizeRevampArticle, normalizeStory } from "../normalize";
 
 describe("normalizeRevampArticle", () => {
-  it("keeps a text-only revamp when every visual failed", () => {
+  it("normalizes a text-only columnist revamp with image source and approved columnist", () => {
     const article = normalizeRevampArticle({
       id: "revamp_2e733fc3-54da-473d-b8fa-bfc424830683",
       storyId: "story_a7e8d97605aba0",
-      headline: "Cabinet approves sweeping energy policy",
-      dek: "Ministers backed the measures after a long debate, according to Reuters.",
-      originalHeadline: "Cabinet approves energy policy",
-      sourceUrl: "https://www.reuters.com/world/energy-policy",
-      sourceName: "Reuters",
-      category: "global",
-      region: "wt-wt",
-      blocks: [
-        { type: "heading", text: "The vote" },
-        { type: "paragraph", text: "The cabinet approved the policy after a lengthy debate, according to Reuters." },
+      newspaper: "global",
+      category: "criminal-law-sentencing",
+      region: "us-en",
+      language: "en",
+      columnistName: "Thomas Collins",
+      columnistBeat: "Legal & Government Affairs Reporter",
+      heading: "Federal Commission Updates Sentencing Guidelines for Nonviolent Cases",
+      subHeading: "New federal policy changes clarify retroactive eligibility across U.S. districts.",
+      paragraphs: [
+        "The U.S. Sentencing Commission approved updated federal guidelines aimed at clarifying eligibility for sentence reductions in qualifying cases.",
+        "Legal analysts noted the policy applies across multiple federal circuits and offers clearer guidance for defense attorneys and inmates.",
       ],
-      cover: null,
-      images: [],
-      wordCount: 15,
+      imageSource: {
+        url: "https://media.nbcnews.com/courthouse.jpg",
+        credit: "Getty Images / NBC News",
+        pageUrl: "https://www.nbcnews.com/politics/sentencing-update",
+      },
+      originalHeadline: "Sentencing Commission updates guidelines",
+      sourceUrl: "https://www.nbcnews.com/politics/sentencing-update",
+      sourceName: "NBC News",
       createdAt: new Date().toISOString(),
-      model: "gemini-test",
-      basis: "summary",
-      imageErrors: ["Every configured image key and account is out of quota."],
+      model: "gemini-3.5-flash-lite",
+      basis: "full-article",
     });
 
     expect(article).not.toBeNull();
-    expect(article?.cover).toBeNull();
-    expect(article?.images).toEqual([]);
-    expect(article?.imageErrors).toHaveLength(1);
+    expect(article?.columnistName).toBe("Thomas Collins");
+    expect(article?.imageSource.credit).toBe("Getty Images / NBC News");
+    expect(article?.paragraphs).toHaveLength(2);
+  });
+
+  it("never keeps an unapproved columnist name and falls back to the 15-columnist roster", () => {
+    const article = normalizeRevampArticle({
+      id: "revamp_2e733fc3-54da-473d-b8fa-bfc424830684",
+      storyId: "story_a7e8d97605aba1",
+      newspaper: "sports",
+      category: "sports",
+      columnistName: "Random Unapproved Writer",
+      heading: "Championship Contenders Open Training Camp Ahead of Season",
+      subHeading: "Coaches focus on team discipline and rookie development.",
+      paragraphs: [
+        "Players returned to the field this week as coaches emphasized fundamentals and conditioning ahead of opening day.",
+      ],
+      sourceUrl: "https://www.tmz.com/sports/training-camp",
+      sourceName: "TMZ",
+      createdAt: new Date().toISOString(),
+    });
+
+    expect(article).not.toBeNull();
+    expect(COLUMNISTS.some((c) => c.name === article?.columnistName)).toBe(true);
+    expect(article?.columnistName).toBe("Jake Harrison");
   });
 });
 
 describe("normalizeStory", () => {
-  it("accepts single-source fills with the unverified badge", () => {
+  it("preserves priority channel flag and inmate criteria evaluation", () => {
     const story = normalizeStory({
       id: "story_1234567890abcd",
       rank: 1,
-      headline: "A fresh report from an open outlet",
-      summary: "A concise verified RSS description.",
-      category: "global",
-      region: "wt-wt",
-      sourceName: "The Guardian",
-      sourceUrl: "https://www.theguardian.com/world/example",
-      verification: {
-        verified: false,
-        sourceCount: 1,
-        badge: "Single Source / Unverified: The Guardian · 2h ago",
-        confidence: 0.55,
-        sources: [{
-          name: "The Guardian",
-          domain: "theguardian.com",
-          url: "https://www.theguardian.com/world/example",
-          direct: true,
-        }],
+      headline: "Community College Expands Inmate Education Grant Access",
+      summary: "More incarcerated learners can now enroll in accredited coursework.",
+      newspaper: "global",
+      category: "inmate-education",
+      region: "us-en",
+      sourceName: "NBC News",
+      sourceUrl: "https://www.nbcnews.com/news/inmate-education",
+      priorityChannel: true,
+      criteria: {
+        allPassed: true,
+        passedCount: 8,
+        tier: "green",
+        checks: {
+          usRelevance: true,
+          inmateSuitability: true,
+          positiveValue: true,
+          educationalValue: true,
+          contentSensitivity: true,
+          evergreenValue: true,
+          timelessOneMonth: true,
+          feelsUpdated: true,
+        },
       },
-      fallback: true,
+      verification: {
+        verified: true,
+        sourceCount: 2,
+        badge: "NBC News + 1 more",
+        confidence: 1,
+        sources: [
+          {
+            name: "NBC News",
+            domain: "nbcnews.com",
+            url: "https://www.nbcnews.com/news/inmate-education",
+            direct: true,
+          },
+        ],
+      },
     });
     expect(story).not.toBeNull();
-    expect(story?.verification.verified).toBe(false);
-    expect(story?.verification.badge).toContain("Single Source / Unverified");
+    expect(story?.priorityChannel).toBe(true);
+    expect(story?.criteria?.tier).toBe("green");
+    expect(story?.criteria?.allPassed).toBe(true);
   });
 });
